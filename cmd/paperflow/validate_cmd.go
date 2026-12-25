@@ -65,11 +65,11 @@ func runValidate(opts *options) error {
 			}
 		}
 	case config.IngestAPI:
-		if info, err := os.Stat(cfg.TokenFile); err == nil {
-			if perm := info.Mode().Perm(); perm&0077 != 0 {
-				r.warn("token: %s has permissions %04o, should be 0600", cfg.TokenFile, perm)
+		if _, err := os.Stat(cfg.TokenFile); err == nil {
+			if access, err := config.CheckTokenAccess(cfg.TokenFile); err != nil {
+				r.warn("token: %v", err)
 			} else {
-				r.ok("token: %s (permissions %04o)", cfg.TokenFile, perm)
+				r.ok("token: %s (%s)", cfg.TokenFile, access)
 			}
 		}
 		// Only contact Paperless once the URL and token are known to be usable.

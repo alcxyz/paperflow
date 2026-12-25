@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -144,6 +145,36 @@ func TestExpandTilde(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("ExpandTilde(%q) = %q, want %q", tt.input, got, tt.want)
 		}
+	}
+}
+
+func TestDefaultDirectories(t *testing.T) {
+	home := t.TempDir()
+	for _, name := range []string{"HOME", "USERPROFILE"} {
+		t.Setenv(name, home)
+	}
+	t.Setenv("AppData", filepath.Join(home, "Roaming"))
+	t.Setenv("LocalAppData", filepath.Join(home, "Local"))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+
+	configDir := filepath.Join(home, ".config", "paperflow")
+	stateDir := filepath.Join(home, ".local", "state", "paperflow")
+	if runtime.GOOS == "windows" {
+		configDir = filepath.Join(home, "Roaming", "paperflow")
+		stateDir = filepath.Join(home, "Local", "paperflow")
+		if got := ExpandTilde(`~\Documents`); got != filepath.Join(home, "Documents") {
+			t.Errorf("ExpandTilde = %q", got)
+		}
+	}
+	if got := DefaultConfigPath(); got != filepath.Join(configDir, "config.toml") {
+		t.Errorf("DefaultConfigPath = %q", got)
+	}
+	if got := DefaultTokenPath(); got != filepath.Join(configDir, "token") {
+		t.Errorf("DefaultTokenPath = %q", got)
+	}
+	if got := StateDir(); got != stateDir {
+		t.Errorf("StateDir = %q, want %q", got, stateDir)
 	}
 }
 

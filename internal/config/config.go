@@ -109,10 +109,16 @@ func DefaultConfig() *Config {
 	}
 }
 
-// XDGConfigHome returns $XDG_CONFIG_HOME, or ~/.config when it is unset.
+// XDGConfigHome returns $XDG_CONFIG_HOME. When it is unset, it returns
+// ~/.config, or %AppData% on Windows.
 func XDGConfigHome() string {
 	if configHome := os.Getenv("XDG_CONFIG_HOME"); configHome != "" {
 		return configHome
+	}
+	if runtime.GOOS == "windows" {
+		if appData, err := os.UserConfigDir(); err == nil {
+			return appData
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -132,9 +138,13 @@ func DefaultTokenPath() string {
 }
 
 // StateDir returns the directory for data paperflow keeps between runs,
-// respecting XDG.
+// respecting XDG. Its default is below ~/.local/state, or %LocalAppData% on
+// Windows.
 func StateDir() string {
 	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" && runtime.GOOS == "windows" {
+		stateHome, _ = os.UserCacheDir()
+	}
 	if stateHome == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -198,18 +208,12 @@ func (c *Config) loadFile(path string) error {
 
 // LoadToken reads the API token from path and warns about loose permissions.
 func LoadToken(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-
-	if perm := info.Mode().Perm(); perm&0077 != 0 {
-		fmt.Fprintf(os.Stderr, "warning: token file %s has permissions %04o, should be 0600\n", path, perm)
-	}
-
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
+	}
+	if _, err := CheckTokenAccess(path); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 	}
 
 	return strings.TrimSpace(string(data)), nil
@@ -428,7 +432,8 @@ func AbsPath(path string) string {
 	return filepath.Clean(path)
 }
 
-// ExpandTilde replaces a leading ~ with the user's home directory.
+// ExpandTilde replaces a leading ~ with the user's home directory. On Windows,
+// a backslash can follow it too.
 func ExpandTilde(path string) string {
 	if !strings.HasPrefix(path, "~") {
 		return path
@@ -440,7 +445,7 @@ func ExpandTilde(path string) string {
 	if path == "~" {
 		return home
 	}
-	if strings.HasPrefix(path, "~/") {
+	if os.IsPathSeparator(path[1]) {
 		return filepath.Join(home, path[2:])
 	}
 	return path

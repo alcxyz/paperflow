@@ -189,17 +189,13 @@ func writeTokenFile(path, token string) error {
 		return err
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".paperflow-token-*")
+	tmp, err := createPrivateTemp(filepath.Dir(path), ".paperflow-token-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 
-	// Set the exact mode even when the process has a restrictive umask.
-	err = tmp.Chmod(0600)
-	if err == nil {
-		_, err = tmp.WriteString(token + "\n")
-	}
+	_, err = tmp.WriteString(token + "\n")
 	if err == nil {
 		err = tmp.Sync()
 	}

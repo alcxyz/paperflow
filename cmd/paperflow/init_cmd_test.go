@@ -44,9 +44,11 @@ func assertSyntheticToken(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	private := info.Mode().Perm() == 0600 || runtime.GOOS == "windows"
-	if !info.Mode().IsRegular() || !private {
-		t.Errorf("token mode = %v, want regular 0600", info.Mode())
+	if !info.Mode().IsRegular() {
+		t.Errorf("token mode = %v, want a regular file", info.Mode())
+	}
+	if _, err := config.CheckTokenAccess(path); err != nil {
+		t.Error(err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != "new synthetic value\n" {

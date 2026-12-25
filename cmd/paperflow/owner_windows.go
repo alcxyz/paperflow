@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/rand"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -50,4 +54,33 @@ func tokenOwner(token windows.Token) (*windows.SID, error) {
 	// TOKEN_OWNER holds one pointer to a SID stored later in the same buffer.
 	owner := *(**windows.SID)(unsafe.Pointer(&buf[0]))
 	return owner.Copy()
+}
+
+// createPrivateTemp creates a temporary file in dir that only the current user,
+// the system and administrators can open. The access list is part of creating
+// the file, so nobody else can open it before the list is in place. It does not
+// inherit entries from dir.
+func createPrivateTemp(dir, pattern string) (*os.File, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;;FA;;;%s)(A;;FA;;;SY)(A;;FA;;;BA)", user.User.Sid))
+	if err != nil {
+		return nil, err
+	}
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+
+	path := filepath.Join(dir, strings.Replace(pattern, "*", rand.Text(), 1))
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ, sa,
+		windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(handle), path), nil
 }
