@@ -9,3 +9,6 @@ import "os"
 func Open(path string) (*os.File, error) {
 	return os.Open(path)
 }
+
+// inUse reports whether err means that another program has the file open.
+func inUse(error) bool { return false }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/fileops"
 	"github.com/alcxyz/paperflow/internal/ingest"
 	"github.com/alcxyz/paperflow/internal/notify"
 	"github.com/alcxyz/paperflow/internal/organizer"
@@ -31,6 +32,9 @@ const (
 	// the directory at WatchDir. Not every way of losing it causes an event.
 	// On Windows a rename never does.
 	defaultRootCheckInterval = time.Minute
+	// defaultInUseRetry is the wait before trying again to move a file that
+	// another program has open. Closing it causes no event.
+	defaultInUseRetry = 30 * time.Second
 )
 
 // Watcher monitors a directory for new files and processes them.
@@ -43,6 +47,7 @@ type Watcher struct {
 
 	settleDelay       time.Duration
 	rootCheckInterval time.Duration
+	inUseRetry        time.Duration
 
 	// root identifies the directory that Run watches.
 	root fs.FileInfo
@@ -51,6 +56,7 @@ type Watcher struct {
 
 	mu      sync.Mutex
 	pending map[string]*pendingEvent
+	closed  bool // no more files are scheduled
 	// active counts running handleEvent calls. It only grows from the event
 	// loop or, with mu held, from a pending timer.
 	active sync.WaitGroup
@@ -90,6 +96,7 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		archiver:          archiver,
 		settleDelay:       settleDelay,
 		rootCheckInterval: defaultRootCheckInterval,
+		inUseRetry:        defaultInUseRetry,
 		pending:           make(map[string]*pendingEvent),
 	}, nil
 }
@@ -301,9 +308,23 @@ func (w *Watcher) scheduleEvent(path string) {
 	if pending, ok := w.pending[path]; ok {
 		pending.timer.Stop()
 	}
+	w.startTimer(path, w.settleDelay)
+}
 
+// retryLater schedules path again after another program kept it from being
+// moved, unless a new event has already done so.
+func (w *Watcher) retryLater(path string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.pending[path]; !ok && !w.closed {
+		w.startTimer(path, w.inUseRetry)
+	}
+}
+
+// startTimer handles path after delay. The caller holds mu.
+func (w *Watcher) startTimer(path string, delay time.Duration) {
 	pending := &pendingEvent{}
-	pending.timer = time.AfterFunc(w.settleDelay, func() {
+	pending.timer = time.AfterFunc(delay, func() {
 		w.mu.Lock()
 		if w.pending[path] != pending {
 			w.mu.Unlock()
@@ -323,6 +344,7 @@ func (w *Watcher) cancelPending() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.closed = true
 	for path, pending := range w.pending {
 		pending.timer.Stop()
 		delete(w.pending, path)
@@ -372,6 +394,11 @@ func (w *Watcher) handleEvent(path string) {
 	}
 
 	result, err := w.organizer.ProcessFile(path)
+	if errors.Is(err, fileops.ErrInUse) {
+		log.Printf("%s is in use by another program, trying again in %s", filename, w.inUseRetry)
+		w.retryLater(path)
+		return
+	}
 	if err != nil {
 		log.Printf("error processing %s: %v", filename, err)
 		return

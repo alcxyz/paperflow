@@ -35,7 +35,7 @@ var (
 // change made to src, while it was being copied stays at src.
 func Move(src, dst string) (string, error) {
 	path, err := renameUnique(src, dst)
-	if err == nil || errors.Is(err, errNoFreeName) {
+	if err == nil || !copyCanHelp(err) {
 		return path, err
 	}
 
@@ -58,7 +58,7 @@ func MoveOpen(in *os.File, dst string) (string, error) {
 	}
 
 	path, err := renameUnique(src, dst)
-	if errors.Is(err, errNoFreeName) {
+	if err != nil && !copyCanHelp(err) {
 		return "", err
 	}
 	if err != nil {
@@ -75,7 +75,8 @@ func MoveOpen(in *os.File, dst string) (string, error) {
 	// something moved the file on, and in still has its content.
 	if err := checkFile(path, in, want); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if _, restoreErr := renameUnique(path, src); restoreErr != nil {
-			return "", fmt.Errorf("%w, and the other file is kept as %s: %w", err, path, restoreErr)
+			// Not wrapped: ErrInUse would say that nothing was moved.
+			return "", fmt.Errorf("%w, and the other file is kept as %s: %v", err, path, restoreErr)
 		}
 		return "", err
 	}
@@ -139,6 +140,12 @@ func sameContent(path string, in *os.File) (bool, error) {
 	}
 }
 
+// copyCanHelp reports whether copying src can succeed where renaming it failed.
+// A file in use could be copied, but then not removed.
+func copyCanHelp(err error) bool {
+	return !errors.Is(err, errNoFreeName) && !errors.Is(err, ErrInUse)
+}
+
 // moveCopy moves in by copying it.
 func moveCopy(in *os.File, dst string) (string, error) {
 	path, copied, err := copyUnique(in, dst)
@@ -190,7 +197,8 @@ func removeCopied(src string, copied fs.FileInfo) error {
 		return os.Remove(claimed)
 	}
 	if _, restoreErr := renameUnique(claimed, src); restoreErr != nil {
-		return fmt.Errorf("%s changed while it was copied and is kept as %s: %w", src, claimed, restoreErr)
+		// Not wrapped: ErrInUse would say that nothing was moved.
+		return fmt.Errorf("%s changed while it was copied and is kept as %s: %v", src, claimed, restoreErr)
 	}
 	return err
 }
@@ -262,6 +270,10 @@ func hiddenName() string {
 
 var errNoFreeName = errors.New("no free destination name")
 
+// ErrInUse reports that another program has the file open in a way that keeps it
+// from being moved. Nothing was changed. This happens only on Windows.
+var ErrInUse = errors.New("in use by another program")
+
 // ErrMoved reports that a path no longer names the file that was opened there.
 var ErrMoved = errors.New("no longer the file that was opened")
 
@@ -277,7 +289,11 @@ func renameUnique(src, dst string) (string, error) {
 		path := candidate(dst, ts, n)
 		_, err := os.Lstat(path)
 		if errors.Is(err, fs.ErrNotExist) {
-			return path, os.Rename(src, path)
+			err := os.Rename(src, path)
+			if inUse(err) {
+				return "", fmt.Errorf("%w: %w", ErrInUse, err)
+			}
+			return path, err
 		}
 		if err != nil {
 			return "", err

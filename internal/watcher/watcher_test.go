@@ -514,3 +514,20 @@ func TestShutdown_FinishesIngestionThenArchives(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryLater(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	w.inUseRetry = time.Millisecond
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w.retryLater(path)
+	waitFor(t, 5*time.Second, func() bool { return !exists(path) })
+	w.shutdown()
+
+	writeTestFile(t, path, []byte("data"))
+	w.retryLater(path)
+	if len(w.pending) != 0 || !exists(path) {
+		t.Error("nothing should be scheduled after a shutdown")
+	}
+}

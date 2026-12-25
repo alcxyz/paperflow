@@ -1,6 +1,7 @@
 package fileops
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -18,4 +19,10 @@ func Open(path string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+// inUse reports whether err means that another program has the file open.
+func inUse(err error) bool {
+	const sharingViolation, lockViolation syscall.Errno = 32, 33
+	return errors.Is(err, sharingViolation) || errors.Is(err, lockViolation)
 }
