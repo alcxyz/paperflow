@@ -49,7 +49,7 @@ func TestDirectoryIngester_SchedulesArchive(t *testing.T) {
 	}
 
 	ing := &DirectoryIngester{Dir: filepath.Join(tmp, "ingest"), Archiver: archiver}
-	if err := ing.Ingest(src); err != nil {
+	if err := ing.Ingest(openFile(t, src), filepath.Base(src)); err != nil {
 		t.Fatalf("Ingest: %v", err)
 	}
 
@@ -71,7 +71,7 @@ func TestDirectoryIngester_NilArchiver(t *testing.T) {
 	}
 
 	ing := &DirectoryIngester{Dir: filepath.Join(tmp, "ingest")}
-	if err := ing.Ingest(src); err != nil {
+	if err := ing.Ingest(openFile(t, src), filepath.Base(src)); err != nil {
 		t.Fatalf("Ingest: %v", err)
 	}
 }

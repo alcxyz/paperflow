@@ -1,6 +1,7 @@
 package organizer
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -22,6 +23,8 @@ type Result struct {
 	Ingested bool
 	// IngestFailed reports that the file was sorted but could not be ingested.
 	IngestFailed bool
+	// TooLarge reports that ingestion failed because of the upload limit.
+	TooLarge bool
 }
 
 // Organizer handles sorting files into bucket/year/month directories.
@@ -80,8 +83,28 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 		return nil, fmt.Errorf("creating directory %s: %w", destDir, err)
 	}
 
+	// Keep the file open from before the move until it is ingested, so that the
+	// document that is sorted is also the one that gets ingested, whatever
+	// happens to its path meanwhile. A file that cannot be read is still sorted.
+	var file *os.File
+	var openErr error
+	if o.shouldIngest(b, ext) {
+		if file, openErr = fileops.Open(path); openErr == nil {
+			defer func() { _ = file.Close() }()
+		}
+	}
+
 	// On a name collision, Move appends a timestamp suffix.
-	destPath, err = fileops.Move(path, destPath)
+	if file != nil {
+		var sorted *os.File
+		destPath, sorted, err = fileops.MoveOpen(file, destPath)
+		if err == nil {
+			defer func() { _ = sorted.Close() }()
+			file = sorted
+		}
+	} else {
+		destPath, err = fileops.Move(path, destPath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("moving %s to %s: %w", path, destDir, err)
 	}
@@ -90,8 +113,13 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 
 	// Ingest if applicable.
 	if o.shouldIngest(b, ext) {
-		if err := o.ingester.Ingest(destPath); err != nil {
+		err := openErr
+		if err == nil {
+			err = o.ingester.Ingest(file, filepath.Base(destPath))
+		}
+		if err != nil {
 			result.IngestFailed = true
+			result.TooLarge = errors.Is(err, ingest.ErrTooLarge)
 			log.Printf("warning: ingest failed for %s: %v", filename, err)
 		} else {
 			result.Ingested = true

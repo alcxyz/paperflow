@@ -3,10 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -108,10 +110,16 @@ func DefaultConfig() *Config {
 	}
 }
 
-// XDGConfigHome returns $XDG_CONFIG_HOME, or ~/.config when it is unset.
+// XDGConfigHome returns $XDG_CONFIG_HOME. When it is unset, it returns
+// ~/.config, or %AppData% on Windows.
 func XDGConfigHome() string {
 	if configHome := os.Getenv("XDG_CONFIG_HOME"); configHome != "" {
 		return configHome
+	}
+	if runtime.GOOS == "windows" {
+		if appData, err := os.UserConfigDir(); err == nil {
+			return appData
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -128,6 +136,24 @@ func DefaultConfigPath() string {
 // DefaultTokenPath returns the default token file path, respecting XDG.
 func DefaultTokenPath() string {
 	return filepath.Join(XDGConfigHome(), "paperflow", "token")
+}
+
+// StateDir returns the directory for data paperflow keeps between runs,
+// respecting XDG. Its default is below ~/.local/state, or %LocalAppData% on
+// Windows.
+func StateDir() string {
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" && runtime.GOOS == "windows" {
+		stateHome, _ = os.UserCacheDir()
+	}
+	if stateHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			home = "~"
+		}
+		stateHome = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(stateHome, "paperflow")
 }
 
 // LoadConfig builds the configuration from defaults, the config file at path
@@ -183,18 +209,12 @@ func (c *Config) loadFile(path string) error {
 
 // LoadToken reads the API token from path and warns about loose permissions.
 func LoadToken(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-
-	if perm := info.Mode().Perm(); perm&0077 != 0 {
-		fmt.Fprintf(os.Stderr, "warning: token file %s has permissions %04o, should be 0600\n", path, perm)
-	}
-
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
+	}
+	if _, err := CheckTokenAccess(path); err != nil {
+		log.Printf("warning: %v", err)
 	}
 
 	return strings.TrimSpace(string(data)), nil
@@ -239,7 +259,8 @@ func setIfNotEmpty(dst *string, value string) {
 }
 
 // Check reports settings that would keep paperflow from running correctly.
-// It does not touch the filesystem or network. Multiple problems are joined.
+// It reads the filesystem only to recognize different names for the same
+// directory, and does not use the network. Multiple problems are joined.
 func (c *Config) Check() error {
 	var errs []error
 
@@ -252,14 +273,21 @@ func (c *Config) Check() error {
 	switch c.Ingest {
 	case IngestNone:
 	case IngestDirectory:
-		switch c.IngestDir {
-		case "":
+		// Files paperflow puts in watch_dir would be sorted and ingested again.
+		// Files archived in ingest_dir would be consumed again by Paperless.
+		if c.IngestDir == "" {
 			errs = append(errs, errors.New("ingest_dir: must be set for directory ingestion"))
-		case c.WatchDir:
+		} else if SameDir(c.IngestDir, c.WatchDir) {
 			errs = append(errs, errors.New("ingest_dir: must differ from watch_dir"))
 		}
 		if c.IngestArchiveDir != "" {
 			errs = append(errs, checkDuration("ingest_archive_after", c.IngestArchiveAfter))
+			if SameDir(c.IngestArchiveDir, c.WatchDir) {
+				errs = append(errs, errors.New("ingest_archive_dir: must differ from watch_dir"))
+			}
+			if SameDir(c.IngestArchiveDir, c.IngestDir) {
+				errs = append(errs, errors.New("ingest_archive_dir: must differ from ingest_dir"))
+			}
 		}
 	case IngestAPI:
 		if u, err := url.Parse(c.PaperlessURL); err != nil || u.Scheme == "" || u.Host == "" {
@@ -272,6 +300,8 @@ func (c *Config) Check() error {
 		errs = append(errs, fmt.Errorf("ingest: unknown method %q (must be directory, api, or none)", c.Ingest))
 	}
 
+	errs = append(errs, checkBuckets(c.Buckets)...)
+
 	for _, pattern := range c.Exclude.Patterns {
 		if err := checkPattern(pattern); err != nil {
 			errs = append(errs, fmt.Errorf("exclude: invalid pattern %q: %w", pattern, err))
@@ -279,6 +309,71 @@ func (c *Config) Check() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// checkBuckets reports extensions that belong to more than one bucket. Files
+// with such an extension would be sorted into either bucket at random.
+// Extensions are compared as bucket.GetBucket matches them.
+func checkBuckets(buckets map[string][]string) []error {
+	names := make([]string, 0, len(buckets))
+	for name := range buckets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var errs []error
+	owner := make(map[string]string)
+	for _, name := range names {
+		for _, ext := range buckets[name] {
+			ext = strings.ToLower(ext)
+			first, ok := owner[ext]
+			if !ok {
+				owner[ext] = name
+			} else if first != name {
+				errs = append(errs, fmt.Errorf("buckets: extension %q is in both %q and %q", ext, first, name))
+			}
+		}
+	}
+	return errs
+}
+
+// SameDir reports whether a and b name the same directory, also through
+// symbolic links or, for existing directories, any other alias. Neither has to
+// exist yet.
+func SameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if resolvePath(a) == resolvePath(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// resolvePath resolves symbolic links in path, including those to a target that
+// does not exist yet.
+func resolvePath(path string) string {
+	const maxLinks = 40
+	return resolveLinks(path, maxLinks)
+}
+
+func resolveLinks(path string, maxLinks int) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	if target, err := os.Readlink(path); err == nil && maxLinks > 0 {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		return resolveLinks(target, maxLinks-1)
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolveLinks(parent, maxLinks), filepath.Base(path))
 }
 
 // checkPattern reports whether pattern is a valid filepath.Match pattern.
@@ -338,7 +433,8 @@ func AbsPath(path string) string {
 	return filepath.Clean(path)
 }
 
-// ExpandTilde replaces a leading ~ with the user's home directory.
+// ExpandTilde replaces a leading ~ with the user's home directory. On Windows,
+// a backslash can follow it too.
 func ExpandTilde(path string) string {
 	if !strings.HasPrefix(path, "~") {
 		return path
@@ -350,7 +446,7 @@ func ExpandTilde(path string) string {
 	if path == "~" {
 		return home
 	}
-	if strings.HasPrefix(path, "~/") {
+	if os.IsPathSeparator(path[1]) {
 		return filepath.Join(home, path[2:])
 	}
 	return path

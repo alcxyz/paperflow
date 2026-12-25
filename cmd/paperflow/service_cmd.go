@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/xml"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
 )
@@ -41,6 +43,9 @@ func serviceInstall(opts *options) error {
 	}
 
 	extraFlags := serviceFlags(opts.flags)
+	if opts.overrides.DryRun {
+		fmt.Println("Installing with --dry-run: the service will only log what it would do.")
+	}
 
 	switch runtime.GOOS {
 	case "linux":
@@ -48,7 +53,7 @@ func serviceInstall(opts *options) error {
 	case "darwin":
 		return installLaunchd(exePath, extraFlags)
 	default:
-		return fmt.Errorf("service install not supported on %s", runtime.GOOS)
+		return installTask(exePath, extraFlags)
 	}
 }
 
@@ -60,9 +65,9 @@ func serviceFlags(fs *flag.FlagSet) []string {
 	fs.Visit(func(f *flag.Flag) {
 		value := f.Value.String()
 		switch f.Name {
-		case "dry-run", "version", "v":
+		case "version", "v", "stop-event":
 			return
-		case "watch", "ingest-dir", "ingest-archive-dir", "paperless-token-file", "config":
+		case "watch", "ingest-dir", "ingest-archive-dir", "paperless-token-file", "config", "log-file":
 			value = config.AbsPath(value)
 		}
 
@@ -84,27 +89,45 @@ func serviceUninstall() error {
 	case "darwin":
 		return uninstallLaunchd()
 	default:
-		return fmt.Errorf("service uninstall not supported on %s", runtime.GOOS)
+		return uninstallTask()
 	}
 }
 
 func serviceStatus() error {
 	switch runtime.GOOS {
 	case "linux":
-		cmd := exec.Command("systemctl", "--user", "status", "paperflow")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		_ = cmd.Run() // systemctl returns non-zero for inactive services
-		return nil
+		return showStatus("systemctl", "--user", "status", "paperflow")
 	case "darwin":
-		cmd := exec.Command("launchctl", "list", "com.alcxyz.paperflow")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		_ = cmd.Run()
-		return nil
+		return showStatus("launchctl", "list", launchdLabel)
 	default:
-		return fmt.Errorf("service status not supported on %s", runtime.GOOS)
+		return showTask()
 	}
+}
+
+// showStatus runs a status command and shows its output. A non-zero exit is not
+// an error: it is how these commands report a stopped or missing service.
+func showStatus(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	var exitErr *exec.ExitError
+	if err := cmd.Run(); err != nil && !errors.As(err, &exitErr) {
+		return fmt.Errorf("showing service status: %w", err)
+	}
+	return nil
+}
+
+// runCommand runs a service manager command. The error includes its output.
+func runCommand(name string, args ...string) error {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	command := strings.Join(append([]string{name}, args...), " ")
+	if text := strings.TrimSpace(string(out)); text != "" {
+		return fmt.Errorf("%s: %w: %s", command, err, text)
+	}
+	return fmt.Errorf("%s: %w", command, err)
 }
 
 // systemd
@@ -175,11 +198,15 @@ func installSystemd(exePath string, extraFlags []string) error {
 	fmt.Printf("Wrote %s\n", servicePath)
 
 	// Reload and enable.
-	if err := exec.Command("systemctl", "--user", "daemon-reload").Run(); err != nil {
-		return fmt.Errorf("daemon-reload: %w", err)
+	if err := runCommand("systemctl", "--user", "daemon-reload"); err != nil {
+		return err
 	}
-	if err := exec.Command("systemctl", "--user", "enable", "--now", "paperflow").Run(); err != nil {
-		return fmt.Errorf("enable: %w", err)
+	if err := runCommand("systemctl", "--user", "enable", "paperflow"); err != nil {
+		return err
+	}
+	// Unlike "enable --now", this also applies new flags to a running service.
+	if err := runCommand("systemctl", "--user", "restart", "paperflow"); err != nil {
+		return err
 	}
 
 	fmt.Println("Service installed and started.")
@@ -188,14 +215,22 @@ func installSystemd(exePath string, extraFlags []string) error {
 }
 
 func uninstallSystemd() error {
-	_ = exec.Command("systemctl", "--user", "disable", "--now", "paperflow").Run()
-
 	servicePath := systemdServicePath()
-	if err := os.Remove(servicePath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing service file: %w", err)
+	if _, err := os.Lstat(servicePath); errors.Is(err, os.ErrNotExist) {
+		fmt.Println("Service is not installed.")
+		return nil
 	}
 
-	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	if err := runCommand("systemctl", "--user", "disable", "--now", "paperflow"); err != nil {
+		return fmt.Errorf("stopping the service, %s is kept: %w", servicePath, err)
+	}
+	if err := os.Remove(servicePath); err != nil {
+		return fmt.Errorf("removing service file: %w", err)
+	}
+	if err := runCommand("systemctl", "--user", "daemon-reload"); err != nil {
+		return fmt.Errorf("service file removed, but systemd was not updated: %w", err)
+	}
+
 	fmt.Println("Service uninstalled.")
 	return nil
 }
@@ -203,6 +238,10 @@ func uninstallSystemd() error {
 // launchd
 
 const launchdLabel = "com.alcxyz.paperflow"
+
+// launchdStopTimeout bounds the wait for launchd to stop the service. launchd
+// itself kills a process that has not exited 20 seconds after being told to.
+var launchdStopTimeout = 30 * time.Second
 
 func launchdPlistPath() string {
 	home, _ := os.UserHomeDir()
@@ -253,8 +292,9 @@ func installLaunchd(exePath string, extraFlags []string) error {
 		return fmt.Errorf("creating LaunchAgents directory: %w", err)
 	}
 
-	// Unload existing service if present.
-	_ = exec.Command("launchctl", "unload", plistPath).Run()
+	if err := stopLaunchd(plistPath); err != nil {
+		return fmt.Errorf("stopping the installed service, %s is unchanged: %w", plistPath, err)
+	}
 
 	plist := generateLaunchdPlist(exePath, extraFlags)
 	if err := os.WriteFile(plistPath, []byte(plist), 0644); err != nil {
@@ -262,8 +302,16 @@ func installLaunchd(exePath string, extraFlags []string) error {
 	}
 	fmt.Printf("Wrote %s\n", plistPath)
 
-	if err := exec.Command("launchctl", "load", plistPath).Run(); err != nil {
-		return fmt.Errorf("launchctl load: %w", err)
+	if err := runCommand("launchctl", "load", plistPath); err != nil {
+		return err
+	}
+	// "launchctl load" can fail and still exit with 0.
+	loaded, err := launchdLoaded()
+	if err != nil {
+		return err
+	}
+	if !loaded {
+		return fmt.Errorf("launchd did not load %s. If the service is disabled, run: launchctl enable gui/%d/%s", plistPath, os.Getuid(), launchdLabel)
 	}
 
 	fmt.Println("Service installed and started.")
@@ -273,12 +321,51 @@ func installLaunchd(exePath string, extraFlags []string) error {
 
 func uninstallLaunchd() error {
 	plistPath := launchdPlistPath()
-	_ = exec.Command("launchctl", "unload", plistPath).Run()
+	if err := stopLaunchd(plistPath); err != nil {
+		return fmt.Errorf("stopping the service, %s is kept: %w", plistPath, err)
+	}
 
-	if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
+	err := os.Remove(plistPath)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("Service is not installed.")
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("removing plist: %w", err)
 	}
 
 	fmt.Println("Service uninstalled.")
 	return nil
+}
+
+// stopLaunchd unloads the service if it is loaded. It asks launchd whether the
+// service is gone, since "launchctl unload" can fail and still exit with 0.
+func stopLaunchd(plistPath string) error {
+	loaded, err := launchdLoaded()
+	if err != nil || !loaded {
+		return err
+	}
+	if err := runCommand("launchctl", "unload", plistPath); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(launchdStopTimeout); ; time.Sleep(100 * time.Millisecond) {
+		loaded, err := launchdLoaded()
+		if err != nil || !loaded {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errors.New("the service is still loaded after launchctl unload")
+		}
+	}
+}
+
+// launchdLoaded reports whether launchd knows the service. "launchctl list"
+// exits with a non-zero status for an unknown label.
+func launchdLoaded() (bool, error) {
+	err := runCommand("launchctl", "list", launchdLabel)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return false, nil
+	}
+	return err == nil, err
 }

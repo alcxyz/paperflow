@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
+	"runtime"
 	"testing"
 
 	"github.com/alcxyz/paperflow/internal/config"
@@ -13,6 +13,9 @@ import (
 func TestWriteTokenFile(t *testing.T) {
 	for _, mode := range []os.FileMode{0, 0400, 0600, 0644, 0666} {
 		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			if runtime.GOOS == "windows" && mode == 0400 {
+				t.Skip("Windows does not replace a read-only file")
+			}
 			dir := t.TempDir()
 			path := filepath.Join(dir, "token")
 			if mode != 0 {
@@ -41,8 +44,11 @@ func assertSyntheticToken(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		t.Errorf("token mode = %v, want regular 0600", info.Mode())
+	if !info.Mode().IsRegular() {
+		t.Errorf("token mode = %v, want a regular file", info.Mode())
+	}
+	if _, err := config.CheckTokenAccess(path); err != nil {
+		t.Error(err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != "new synthetic value\n" {
@@ -58,9 +64,7 @@ func TestWriteTokenFileRejectsUnsuitableDestinations(t *testing.T) {
 			target := filepath.Join(t.TempDir(), "target")
 			switch kind {
 			case "fifo":
-				if err := syscall.Mkfifo(path, 0600); err != nil {
-					t.Fatal(err)
-				}
+				makeFifo(t, path)
 			case "directory":
 				if err := os.Mkdir(path, 0700); err != nil {
 					t.Fatal(err)

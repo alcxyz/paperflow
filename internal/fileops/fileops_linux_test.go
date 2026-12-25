@@ -3,6 +3,7 @@ package fileops
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -28,7 +29,7 @@ func TestCopyEmitsMovedTo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Copy(src, filepath.Join(dir, "invoice.pdf")); err != nil {
+	if _, err := copyPath(src, filepath.Join(dir, "invoice.pdf")); err != nil {
 		t.Fatalf("Copy: %v", err)
 	}
 
@@ -81,5 +82,42 @@ func TestMoveAcrossFilesystemsPreservesPermissions(t *testing.T) {
 	}
 	if names := dirNames(t, dir); len(names) != 1 {
 		t.Errorf("destination directory = %v, want only final file", names)
+	}
+}
+
+func TestMoveOpenAcrossFilesystems(t *testing.T) {
+	dir, err := os.MkdirTemp("/dev/shm", "paperflow-test-*")
+	if err != nil {
+		t.Skipf("second filesystem unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	src := filepath.Join(t.TempDir(), "source.pdf")
+	writeFile(t, src, "synthetic document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	writer, err := os.OpenFile(src, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+
+	got, moved, err := MoveOpen(in, filepath.Join(dir, "copy.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = moved.Close() }()
+	// A program that still has the source open does not change what was moved.
+	if _, err := writer.WriteString("something else"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(moved)
+	if err != nil || string(data) != "synthetic document" || readFile(t, got) != "synthetic document" {
+		t.Errorf("open file = %q, %v; want the moved file from its start", data, err)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Errorf("source still present: %v", err)
 	}
 }

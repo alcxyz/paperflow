@@ -2,13 +2,15 @@ package ingest
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/alcxyz/paperflow/internal/config"
 )
 
 // Ingester hands a sorted file to Paperless-ngx.
 type Ingester interface {
-	Ingest(path string) error
+	// Ingest sends the content of file, which has not been read yet, under name.
+	Ingest(file *os.File, name string) error
 }
 
 // New returns the Ingester selected by cfg.Ingest, or nil when ingestion is
@@ -33,9 +35,9 @@ type DirectoryIngester struct {
 	Archiver *Archiver
 }
 
-// Ingest copies path into the consume directory and schedules archival.
-func (d *DirectoryIngester) Ingest(path string) error {
-	destPath, err := IngestDirectory(path, d.Dir)
+// Ingest copies file into the consume directory and schedules archival.
+func (d *DirectoryIngester) Ingest(file *os.File, name string) error {
+	destPath, err := IngestDirectory(file, name, d.Dir)
 	if err != nil {
 		return err
 	}
@@ -49,7 +51,7 @@ type APIIngester struct {
 	Token string
 }
 
-// Ingest uploads path to Paperless-ngx.
-func (a *APIIngester) Ingest(path string) error {
-	return IngestAPI(path, a.URL, a.Token)
+// Ingest uploads file to Paperless-ngx.
+func (a *APIIngester) Ingest(file *os.File, name string) error {
+	return IngestAPI(file, name, a.URL, a.Token)
 }

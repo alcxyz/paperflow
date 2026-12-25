@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/alcxyz/paperflow/internal/config"
 )
@@ -179,22 +178,28 @@ func writeTokenFile(path, token string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("token destination is not a regular file: %s", path)
 		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || stat.Uid != uint32(os.Geteuid()) {
+		owned, err := ownedByCurrentUser(path, info)
+		if err != nil {
+			return fmt.Errorf("checking the owner of the token destination: %w", err)
+		}
+		if !owned {
 			return fmt.Errorf("token destination is not owned by the current user: %s", path)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".paperflow-token-*")
+	tmp, err := createPrivateTemp(filepath.Dir(path), ".paperflow-token-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 
-	// Set the exact mode even when the process has a restrictive umask.
-	err = tmp.Chmod(0600)
+	// Some file systems, such as exFAT, accept the access settings and ignore
+	// them. Check before the token is in the file.
+	if _, err = config.CheckTokenAccess(tmp.Name()); err != nil {
+		err = fmt.Errorf("%s cannot protect the token, keep it elsewhere and set --paperless-token-file: %w", filepath.Dir(path), err)
+	}
 	if err == nil {
 		_, err = tmp.WriteString(token + "\n")
 	}

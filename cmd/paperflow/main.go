@@ -5,7 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
+	"path/filepath"
 
 	"github.com/alcxyz/paperflow/internal/buildinfo"
 	"github.com/alcxyz/paperflow/internal/config"
@@ -18,6 +20,8 @@ var version = "dev"
 // options holds the parsed command line.
 type options struct {
 	configPath  string
+	logFile     string
+	stopEvent   string
 	overrides   config.Overrides
 	showVersion bool
 
@@ -93,6 +97,8 @@ func parseArgs(args []string) (*options, []string, error) {
 	fs.StringVar(&o.PaperlessURL, "paperless-url", "", "Paperless-ngx base `url` (for API ingestion)")
 	fs.StringVar(&o.TokenFile, "paperless-token-file", "", "read the Paperless API token from `file`")
 	fs.StringVar(&opts.configPath, "config", "", "read config from `file`")
+	fs.StringVar(&opts.logFile, "log-file", "", "append the log of watch to `file`")
+	fs.StringVar(&opts.stopEvent, "stop-event", "", "stop watch when the Windows event `name` is set")
 	fs.BoolVar(&o.NoNotify, "no-notify", false, "disable notifications")
 	fs.BoolVar(&o.DryRun, "dry-run", false, "log actions without moving or ingesting files")
 	fs.BoolVar(&opts.showVersion, "version", false, "print version and exit")
@@ -125,7 +131,7 @@ Commands:
   init                  Interactive setup wizard
   watch                 Start watching for files
   validate              Check config for errors
-  service install       Install as a system service (systemd/launchd)
+  service install       Install as a system service (systemd, launchd or Task Scheduler)
   service uninstall     Remove the system service
   service status        Show service status
   version               Print version
@@ -133,7 +139,8 @@ Commands:
 Flags:
 `)
 	fs.VisitAll(func(f *flag.Flag) {
-		if f.Name == "v" {
+		// The service commands set --stop-event themselves.
+		if f.Name == "v" || f.Name == "stop-event" {
 			return
 		}
 		arg, usage := flag.UnquoteUsage(f)
@@ -149,7 +156,51 @@ func printVersion() {
 	fmt.Printf("paperflow %s\n", buildinfo.Resolve(version))
 }
 
+// maxLogSize is the size at which a log file is set aside at the next start.
+const maxLogSize = 10 << 20
+
 func runWatch(opts *options) error {
+	if opts.logFile == "" {
+		return watch(opts)
+	}
+
+	file, err := openLog(config.AbsPath(opts.logFile))
+	if err != nil {
+		return fmt.Errorf("opening log file: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	log.SetOutput(file)
+	defer log.SetOutput(os.Stderr)
+	err = watch(opts)
+	if err != nil {
+		log.Printf("error: %v", err)
+	}
+	return err
+}
+
+// openLog opens the log file at path for appending. A large one is first
+// renamed to path.old, replacing the previous one.
+func openLog(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(path); err == nil && info.Size() > maxLogSize {
+		if err := os.Rename(path, path+".old"); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+}
+
+// realPath resolves symbolic links in the path of an existing file.
+func realPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
+func watch(opts *options) error {
 	cfg, err := config.LoadConfig(opts.configPath, opts.overrides)
 	if err != nil {
 		return err
@@ -157,11 +208,20 @@ func runWatch(opts *options) error {
 	if err := cfg.Check(); err != nil {
 		return fmt.Errorf("invalid configuration (run 'paperflow validate' for details):\n%w", err)
 	}
+	// Each line written to the log would make it a changed file to sort.
+	if opts.logFile != "" && config.SameDir(filepath.Dir(realPath(config.AbsPath(opts.logFile))), cfg.WatchDir) {
+		return fmt.Errorf("the log file must not be in the watch directory %s", cfg.WatchDir)
+	}
 
 	w, err := watcher.NewWatcher(cfg)
 	if err != nil {
 		return err
 	}
 
+	if opts.stopEvent != "" {
+		if err := onStopEvent(opts.stopEvent, w.Stop); err != nil {
+			return err
+		}
+	}
 	return w.Run()
 }

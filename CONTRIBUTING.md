@@ -35,6 +35,7 @@ golangci-lint run
 - `internal/bucket/` -- extension-to-bucket mapping
 - `internal/fileops/` -- atomic copies, moves, and collision-free paths
 - `internal/buildinfo/` -- development build identity
+- `internal/powershell/` -- Windows features that need PowerShell
 
 ## Making changes
 
@@ -45,8 +46,12 @@ golangci-lint run
 5. Open a pull request against `dev`
 
 CI checks formatting, module tidiness, build, vet, lint, race tests, and
-`govulncheck`, then builds release snapshots and the Nix package. All checks
-must pass before merging.
+`govulncheck`, then builds release snapshots and the Nix package. It also builds,
+vets and tests on Windows. All checks must pass before merging.
+
+Without a Windows computer, `GOOS=windows go vet ./...` finds compile errors.
+Tests run there through CI, including one that installs a scheduled task and
+sorts a file.
 
 If you change Go dependencies, update `vendorHash` in `default.nix`; the CI Nix
 job fails with the expected hash when it is stale.
@@ -81,7 +86,15 @@ To cut a release:
    new commits, and `main` must only change through `dev`
 4. CI automatically creates the git tag and runs GoReleaser
 
-This builds binaries for linux/darwin x amd64/arm64, creates a GitHub release with changelog, updates the cask in the [Homebrew tap](https://github.com/alcxyz/homebrew-tap), and publishes to the [AUR](https://aur.archlinux.org/packages/paperflow-bin) (`paperflow-bin`).
+This builds binaries for linux/darwin/windows x amd64/arm64, creates a GitHub release with changelog, updates the cask in the [Homebrew tap](https://github.com/alcxyz/homebrew-tap), and publishes to the [AUR](https://aur.archlinux.org/packages/paperflow-bin) (`paperflow-bin`).
+
+If publishing fails after the tag was created, use "Re-run failed jobs" on that
+workflow run. It continues with the same tag and replaces files that were
+already uploaded. If the failure happened before the GitHub release was public,
+delete the leftover draft release afterwards. A version is not
+released or resumed once a newer one is tagged, because that would downgrade the
+packages. A re-run uses the workflow and configuration of the tagged commit; if
+those need a fix, release a new patch version instead.
 
 CI builds releases with the latest stable Go release; `go.mod` only states the
 minimum supported version.

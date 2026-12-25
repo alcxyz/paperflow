@@ -51,16 +51,46 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+      - name: Test release script
+        run: .github/scripts/prepare-release-test.sh
+
       - name: Vulnerability check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
   release:
     name: Release
-    needs: check
+    needs: [check, windows]
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # Release one version at a time, so an older one cannot replace the packages
+    # of a newer one that was published while it was still being built.
+    concurrency:
+      group: release-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Lets a re-run see whether an earlier attempt finished the release.
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -80,26 +110,15 @@ jobs:
       - name: Validate release archives
         run: |
           set -euo pipefail
-          for tarball in dist/*.tar.gz; do
-            echo "==> Checking $tarball"
-
-            contents=$(tar tzf "$tarball")
-
-            if echo "$contents" | grep -qx '\./$\|^\.'; then
-              echo "FAIL: $tarball contains a '.' directory entry"
-              echo "$contents" | head -20
-              exit 1
-            fi
-
-            for f in paperflow README.md LICENSE; do
-              if ! echo "$contents" | grep -q "$f"; then
-                echo "FAIL: $tarball missing $f"
-                echo "$contents"
-                exit 1
-              fi
-            done
-
-            echo "  OK"
+          for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            case "$platform" in
+              windows_*) archive=$(ls dist/*_"$platform".zip) list=(unzip -Z1) binary=paperflow.exe ;;
+              *) archive=$(ls dist/*_"$platform".tar.gz) list=(tar tzf) binary=paperflow ;;
+            esac
+            echo "==> Checking $archive"
+            # Exactly these files, without a '.' directory entry.
+            contents=$("${list[@]}" "$archive")
+            diff <(printf '%s\n' LICENSE README.md "$binary") <(LC_ALL=C sort <<<"$contents")
           done
 
       - name: Mint Homebrew tap token
@@ -132,24 +151,15 @@ jobs:
         env:
           AUR_KEY_CONTENT: ${{ secrets.AUR_KEY }}
 
-      - name: Auto-tag release
-        id: tag
+      - name: Prepare release
+        id: prepare
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          VERSION="v$(cat VERSION)"
-          if git tag -l "$VERSION" | grep -q . || git ls-remote --tags origin "$VERSION" | grep -q .; then
-            echo "Tag $VERSION already exists, skipping."
-            echo "created=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Creating tag $VERSION"
-            git tag "$VERSION"
-            git push origin "$VERSION"
-            echo "created=true" >> "$GITHUB_OUTPUT"
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          fi
+        run: .github/scripts/prepare-release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Run GoReleaser
-        if: steps.tag.outputs.created == 'true'
+        if: steps.prepare.outputs.publish == 'true'
         uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2"

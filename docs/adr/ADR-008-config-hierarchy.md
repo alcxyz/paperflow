@@ -1,7 +1,7 @@
 # ADR-008: Config hierarchy: defaults, file, env vars, flags
 
 **Status:** Accepted
-**Date:** 2026-04-21
+**Date:** 2026-04-21, updated 2026-12-25 (Windows paths, per [#7](https://github.com/alcxyz/paperflow/issues/7))
 **Applies to:** `internal/config/config.go`, `cmd/paperflow/main.go`
 
 ## Context
@@ -16,6 +16,8 @@ Apply configuration in a four-level hierarchy where each level overrides the pre
 2. **Config file** (`~/.config/paperflow/config.toml`) — persistent user preferences, XDG-compliant path.
 3. **Environment variables** (`PAPERFLOW_*` prefix) — container and CI overrides without touching files.
 4. **CLI flags** — one-off overrides for testing or debugging.
+
+On Windows the config file is `%AppData%\paperflow\config.toml`, where Windows programs keep user settings. State goes to `%LocalAppData%\paperflow`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` take precedence there too when set.
 
 ## Alternatives Considered
 

@@ -1,8 +1,11 @@
 package config
 
 import (
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -85,13 +88,13 @@ patterns = ["*.tmp"]
 		t.Fatalf("LoadConfig: %v", err)
 	}
 
-	if cfg.WatchDir != "/tmp/watch" {
+	if cfg.WatchDir != absolute(t, "/tmp/watch") {
 		t.Errorf("WatchDir = %q, want /tmp/watch", cfg.WatchDir)
 	}
 	if cfg.Ingest != "directory" {
 		t.Errorf("Ingest = %q, want directory", cfg.Ingest)
 	}
-	if cfg.IngestDir != "/tmp/ingest" {
+	if cfg.IngestDir != absolute(t, "/tmp/ingest") {
 		t.Errorf("IngestDir = %q, want /tmp/ingest", cfg.IngestDir)
 	}
 	if cfg.SettleDelay != "4s" {
@@ -147,6 +150,36 @@ func TestExpandTilde(t *testing.T) {
 	}
 }
 
+func TestDefaultDirectories(t *testing.T) {
+	home := t.TempDir()
+	for _, name := range []string{"HOME", "USERPROFILE"} {
+		t.Setenv(name, home)
+	}
+	t.Setenv("AppData", filepath.Join(home, "Roaming"))
+	t.Setenv("LocalAppData", filepath.Join(home, "Local"))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+
+	configDir := filepath.Join(home, ".config", "paperflow")
+	stateDir := filepath.Join(home, ".local", "state", "paperflow")
+	if runtime.GOOS == "windows" {
+		configDir = filepath.Join(home, "Roaming", "paperflow")
+		stateDir = filepath.Join(home, "Local", "paperflow")
+		if got := ExpandTilde(`~\Documents`); got != filepath.Join(home, "Documents") {
+			t.Errorf("ExpandTilde = %q", got)
+		}
+	}
+	if got := DefaultConfigPath(); got != filepath.Join(configDir, "config.toml") {
+		t.Errorf("DefaultConfigPath = %q", got)
+	}
+	if got := DefaultTokenPath(); got != filepath.Join(configDir, "token") {
+		t.Errorf("DefaultTokenPath = %q", got)
+	}
+	if got := StateDir(); got != stateDir {
+		t.Errorf("StateDir = %q, want %q", got, stateDir)
+	}
+}
+
 func TestEnvOverrides(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
@@ -168,7 +201,7 @@ ingest = "none"
 		t.Fatalf("LoadConfig: %v", err)
 	}
 
-	if cfg.WatchDir != "/env/watch" {
+	if cfg.WatchDir != absolute(t, "/env/watch") {
 		t.Errorf("WatchDir = %q, want /env/watch", cfg.WatchDir)
 	}
 	if cfg.Ingest != "directory" {
@@ -191,6 +224,29 @@ func TestLoadToken(t *testing.T) {
 	}
 	if token != "test-token" {
 		t.Errorf("token = %q, want test-token", token)
+	}
+}
+
+// A service has no visible standard error, so the warning belongs in the log.
+func TestLoadTokenLogsLooseAccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits do not open a file to others on Windows")
+	}
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokenPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	if _, err := LoadToken(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logged.String(), "warning: token file") {
+		t.Errorf("log = %q, want a warning", logged.String())
 	}
 }
 
@@ -260,13 +316,13 @@ ingest_dir = "~/ingest"
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.WatchDir != "/tmp/watch" {
+	if cfg.WatchDir != absolute(t, "/tmp/watch") {
 		t.Errorf("WatchDir = %q, want /tmp/watch", cfg.WatchDir)
 	}
 	if want := filepath.Join(home, "ingest"); cfg.IngestDir != want {
 		t.Errorf("IngestDir = %q, want %q", cfg.IngestDir, want)
 	}
-	if cfg.IngestArchiveDir != "/tmp/archive2" {
+	if cfg.IngestArchiveDir != absolute(t, "/tmp/archive2") {
 		t.Errorf("IngestArchiveDir = %q, want /tmp/archive2", cfg.IngestArchiveDir)
 	}
 }
@@ -283,7 +339,7 @@ settle_delay = "4s"
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.WatchDir != "/flag/watch" {
+	if cfg.WatchDir != absolute(t, "/flag/watch") {
 		t.Errorf("WatchDir = %q, want /flag/watch", cfg.WatchDir)
 	}
 	if cfg.SettleDelay != "7s" {
@@ -389,6 +445,28 @@ func TestCheck(t *testing.T) {
 			c.Ingest = IngestAPI
 			c.PaperlessURL = "https://paperless.example.com"
 		}, true},
+		{"archive dir is watch dir", func(c *Config) {
+			c.Ingest = IngestDirectory
+			c.IngestArchiveDir = c.WatchDir
+		}, true},
+		{"archive dir is ingest dir", func(c *Config) {
+			c.Ingest = IngestDirectory
+			c.IngestArchiveDir = c.IngestDir
+		}, true},
+		{"separate archive dir", func(c *Config) {
+			c.Ingest = IngestDirectory
+			c.IngestArchiveDir = "/archive"
+		}, false},
+		{"unused dirs may match", func(c *Config) {
+			c.IngestDir = c.WatchDir
+			c.IngestArchiveDir = c.WatchDir
+		}, false},
+		{"extension in two buckets", func(c *Config) {
+			c.Buckets = map[string][]string{"pdf": {"pdf"}, "scans": {"tiff", "PDF"}}
+		}, true},
+		{"extension twice in one bucket", func(c *Config) {
+			c.Buckets = map[string][]string{"pdf": {"pdf", "PDF"}}
+		}, false},
 		{"bad exclude pattern", func(c *Config) { c.Exclude.Patterns = []string{"[abc"} }, true},
 		{"bad exclude pattern after star", func(c *Config) { c.Exclude.Patterns = []string{"invoice*["} }, true},
 		{"star inside class", func(c *Config) { c.Exclude.Patterns = []string{"a[*]b*", "~$*", "\\*.tmp"} }, false},
@@ -409,10 +487,84 @@ func TestAbsPath(t *testing.T) {
 	if got := AbsPath(""); got != "" {
 		t.Errorf("AbsPath(\"\") = %q, want empty", got)
 	}
-	if got := AbsPath("/a/b/"); got != "/a/b" {
+	if got := AbsPath("/a/b/"); got != absolute(t, "/a/b") {
 		t.Errorf("AbsPath(/a/b/) = %q, want /a/b", got)
 	}
 	if got := AbsPath("rel"); !filepath.IsAbs(got) {
 		t.Errorf("AbsPath(rel) = %q, want absolute", got)
 	}
+}
+
+func TestCheckRecognizesDirectoryAliases(t *testing.T) {
+	base := t.TempDir()
+	inbox := filepath.Join(base, "inbox")
+	if err := os.Mkdir(inbox, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inbox, filepath.Join(base, "inbox-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(base, "base-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("consume", filepath.Join(base, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop-link", filepath.Join(base, "loop-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name            string
+		ingest, archive string
+		wantErr         bool
+	}{
+		{"linked ingest dir", "inbox-link", "", true},
+		{"ingest dir below a linked parent", "base-link/inbox", "", true},
+		{"linked archive dir", "consume", "inbox-link", true},
+		{"missing dirs below a linked parent", "consume", "base-link/consume", true},
+		{"link to a missing dir", "consume", "dangling-link", true},
+		{"link to itself", "consume", "loop-link", false},
+		{"separate dirs", "consume", "base-link/archive", false},
+		{"ingest dir inside watch dir", "inbox/consume", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Ingest = IngestDirectory
+			cfg.WatchDir = inbox
+			cfg.IngestDir = filepath.Join(base, tt.ingest)
+			if tt.archive != "" {
+				cfg.IngestArchiveDir = filepath.Join(base, tt.archive)
+			}
+			if err := cfg.Check(); (err != nil) != tt.wantErr {
+				t.Errorf("Check() = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckNamesBothBuckets(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Buckets = map[string][]string{"b": {"Pdf"}, "a": {"pdf"}, "c": {"PDF"}}
+	err := cfg.Check()
+	if err == nil {
+		t.Fatal("Check accepted an extension in three buckets")
+	}
+	want := `buckets: extension "pdf" is in both "a" and "b"
+buckets: extension "pdf" is in both "a" and "c"`
+	if err.Error() != want {
+		t.Errorf("Check() = %q, want %q", err, want)
+	}
+}
+
+// absolute returns path as the system writes it: on Windows, with a drive
+// letter and backslashes.
+func absolute(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
 }

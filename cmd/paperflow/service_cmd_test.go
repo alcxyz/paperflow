@@ -111,6 +111,7 @@ func TestServiceFlags(t *testing.T) {
 	got := serviceFlags(opts.flags)
 	want := []string{
 		"--config", filepath.Join(wd, "rel/config.toml"),
+		"--dry-run",
 		"--ingest", "api",
 		"--no-notify",
 		"--watch", filepath.Join(home, "Inbox"),

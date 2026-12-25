@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/ingest"
 	"github.com/alcxyz/paperflow/internal/organizer"
 )
 
@@ -20,12 +21,16 @@ type Notifier struct {
 	appName     string
 	batchWindow time.Duration
 	send        sendFunc
+	stateDir    string // where SendOnce remembers what it sent
 
 	mu       sync.Mutex
 	sorted   []*organizer.Result
 	ingested []*organizer.Result
 	failed   []*organizer.Result
 	timer    *time.Timer
+
+	// flushMu lets Close wait for a flush that is already sending.
+	flushMu sync.Mutex
 }
 
 // NewNotifier creates a Notifier from config. If notifications are disabled,
@@ -40,6 +45,7 @@ func NewNotifier(cfg *config.Config) *Notifier {
 		appName:     cfg.Notifications.AppName,
 		batchWindow: dur,
 		send:        sendNotification,
+		stateDir:    config.StateDir(),
 	}
 }
 
@@ -97,6 +103,9 @@ func (n *Notifier) Close() {
 
 // flush sends notifications for all pending results and clears the batches.
 func (n *Notifier) flush() {
+	n.flushMu.Lock()
+	defer n.flushMu.Unlock()
+
 	n.mu.Lock()
 	sorted := n.sorted
 	ingested := n.ingested
@@ -155,12 +164,20 @@ func FormatIngestNotification(results []*organizer.Result) (string, string) {
 // sorted but could not be ingested.
 func FormatIngestFailedNotification(results []*organizer.Result) (string, string) {
 	if len(results) == 1 {
-		return fmt.Sprintf("Ingest failed: %s", results[0].Filename), "See the paperflow log for details."
+		body := "See the paperflow log for details."
+		if results[0].TooLarge {
+			body = fmt.Sprintf("The file is %v. It was sorted but not uploaded.", ingest.ErrTooLarge)
+		}
+		return fmt.Sprintf("Ingest failed: %s", results[0].Filename), body
 	}
 
 	var names []string
 	for _, r := range results {
-		names = append(names, r.Filename)
+		name := r.Filename
+		if r.TooLarge {
+			name += " (too large)"
+		}
+		names = append(names, name)
 	}
 	return fmt.Sprintf("Ingest failed for %d files", len(results)), strings.Join(names, ", ")
 }
