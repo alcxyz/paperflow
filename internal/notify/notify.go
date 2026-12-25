@@ -20,6 +20,7 @@ type Notifier struct {
 	appName     string
 	batchWindow time.Duration
 	send        sendFunc
+	stateDir    string // where SendOnce remembers what it sent
 
 	mu       sync.Mutex
 	sorted   []*organizer.Result
@@ -43,6 +44,7 @@ func NewNotifier(cfg *config.Config) *Notifier {
 		appName:     cfg.Notifications.AppName,
 		batchWindow: dur,
 		send:        sendNotification,
+		stateDir:    config.StateDir(),
 	}
 }
 

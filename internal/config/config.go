@@ -131,6 +131,20 @@ func DefaultTokenPath() string {
 	return filepath.Join(XDGConfigHome(), "paperflow", "token")
 }
 
+// StateDir returns the directory for data paperflow keeps between runs,
+// respecting XDG.
+func StateDir() string {
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			home = "~"
+		}
+		stateHome = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(stateHome, "paperflow")
+}
+
 // LoadConfig builds the configuration from defaults, the config file at path
 // (if it exists), PAPERFLOW_ environment variables, and o, in increasing
 // order of precedence. Paths are made absolute, and the API token is loaded

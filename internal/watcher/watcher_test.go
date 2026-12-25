@@ -16,6 +16,7 @@ import (
 
 func testWatcher(t *testing.T, watchDir string) *Watcher {
 	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cfg := &config.Config{
 		WatchDir: watchDir,
 		Ingest:   "none",

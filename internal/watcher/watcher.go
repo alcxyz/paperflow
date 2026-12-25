@@ -21,6 +21,10 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
+// retryDelay is the wait after the first failed API check. It grows with each
+// attempt.
+var retryDelay = 5 * time.Second
+
 const (
 	defaultSettleDelay = 2 * time.Second
 	// rootCheckInterval is how often Run checks that it still watches the
@@ -106,9 +110,10 @@ func (w *Watcher) Run() error {
 		err = fsw.Add(w.watchDir)
 	}
 	if err != nil {
-		w.notifier.Send("Failed to start", fmt.Sprintf("Cannot watch %s: %v", w.watchDir, err))
+		w.notifier.SendOnce("watch", []string{w.watchDir}, "Failed to start", fmt.Sprintf("Cannot watch %s: %v", w.watchDir, err))
 		return fmt.Errorf("watching %s: %w", w.watchDir, err)
 	}
+	w.notifier.Resolve("watch")
 
 	// Verify Paperless API authentication on startup.
 	if w.config.Ingest == config.IngestAPI {
@@ -121,15 +126,16 @@ func (w *Watcher) Run() error {
 				break
 			}
 			if attempt == 1 {
-				w.notifier.Send("Startup issue", fmt.Sprintf("API auth failed, retrying: %v", lastErr))
+				w.notifier.SendOnce("api", []string{w.config.PaperlessURL, w.config.Token}, "Startup issue", fmt.Sprintf("API auth failed, retrying: %v", lastErr))
 			}
 			if attempt < maxRetries {
-				time.Sleep(time.Duration(attempt*5) * time.Second)
+				time.Sleep(time.Duration(attempt) * retryDelay)
 			}
 		}
 		if lastErr != nil {
 			return fmt.Errorf("paperless API check failed after %d attempts: %w", maxRetries, lastErr)
 		}
+		w.notifier.Resolve("api")
 		log.Printf("Paperless API authenticated successfully")
 	}
 

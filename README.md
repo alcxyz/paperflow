@@ -307,6 +307,8 @@ When multiple files arrive within the batch window (default 3 seconds), a single
 
 Ingestion notifications follow the same batching pattern.
 
+If paperflow cannot start because Paperless rejects or does not answer the API check, or because the watch directory is missing, it sends one notification. It does not repeat it when a service manager restarts paperflow, until the problem is fixed or the URL, token or directory changes. The log records every attempt. A hash that identifies the reported problem is kept in `~/.local/state/paperflow/` (or `$XDG_STATE_HOME/paperflow/`).
+
 ## Running as a service
 
 ### Automatic setup
