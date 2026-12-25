@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/alcxyz/paperflow/internal/config"
 )
@@ -179,8 +178,11 @@ func writeTokenFile(path, token string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("token destination is not a regular file: %s", path)
 		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || stat.Uid != uint32(os.Geteuid()) {
+		owned, err := ownedByCurrentUser(path, info)
+		if err != nil {
+			return fmt.Errorf("checking the owner of the token destination: %w", err)
+		}
+		if !owned {
 			return fmt.Errorf("token destination is not owned by the current user: %s", path)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

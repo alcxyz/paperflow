@@ -7,6 +7,7 @@ archived number.
 
 | ADR | Title | Status |
 |---|---|---|
+| [ADR-001 history](ADR-001-single-binary-minimal-deps-history.md) | Single binary with minimal dependencies | History of [ADR-001](../ADR-001-single-binary-minimal-deps.md) |
 | [ADR-002 history](ADR-002-token-file-separation-history.md) | Separate token file with strict permissions | History of [ADR-002](../ADR-002-token-file-separation.md) |
 | [ADR-006 history](ADR-006-pluggable-ingestion-history.md) | Pluggable ingestion via interface pattern | History of [ADR-006](../ADR-006-pluggable-ingestion.md) |
 | [ADR-007 history](ADR-007-systemd-launchd-service-generation-history.md) | Generated systemd/launchd service definitions | History of [ADR-007](../ADR-007-systemd-launchd-service-generation.md) |

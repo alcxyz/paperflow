@@ -85,13 +85,13 @@ patterns = ["*.tmp"]
 		t.Fatalf("LoadConfig: %v", err)
 	}
 
-	if cfg.WatchDir != "/tmp/watch" {
+	if cfg.WatchDir != absolute(t, "/tmp/watch") {
 		t.Errorf("WatchDir = %q, want /tmp/watch", cfg.WatchDir)
 	}
 	if cfg.Ingest != "directory" {
 		t.Errorf("Ingest = %q, want directory", cfg.Ingest)
 	}
-	if cfg.IngestDir != "/tmp/ingest" {
+	if cfg.IngestDir != absolute(t, "/tmp/ingest") {
 		t.Errorf("IngestDir = %q, want /tmp/ingest", cfg.IngestDir)
 	}
 	if cfg.SettleDelay != "4s" {
@@ -168,7 +168,7 @@ ingest = "none"
 		t.Fatalf("LoadConfig: %v", err)
 	}
 
-	if cfg.WatchDir != "/env/watch" {
+	if cfg.WatchDir != absolute(t, "/env/watch") {
 		t.Errorf("WatchDir = %q, want /env/watch", cfg.WatchDir)
 	}
 	if cfg.Ingest != "directory" {
@@ -260,13 +260,13 @@ ingest_dir = "~/ingest"
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.WatchDir != "/tmp/watch" {
+	if cfg.WatchDir != absolute(t, "/tmp/watch") {
 		t.Errorf("WatchDir = %q, want /tmp/watch", cfg.WatchDir)
 	}
 	if want := filepath.Join(home, "ingest"); cfg.IngestDir != want {
 		t.Errorf("IngestDir = %q, want %q", cfg.IngestDir, want)
 	}
-	if cfg.IngestArchiveDir != "/tmp/archive2" {
+	if cfg.IngestArchiveDir != absolute(t, "/tmp/archive2") {
 		t.Errorf("IngestArchiveDir = %q, want /tmp/archive2", cfg.IngestArchiveDir)
 	}
 }
@@ -283,7 +283,7 @@ settle_delay = "4s"
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.WatchDir != "/flag/watch" {
+	if cfg.WatchDir != absolute(t, "/flag/watch") {
 		t.Errorf("WatchDir = %q, want /flag/watch", cfg.WatchDir)
 	}
 	if cfg.SettleDelay != "7s" {
@@ -431,7 +431,7 @@ func TestAbsPath(t *testing.T) {
 	if got := AbsPath(""); got != "" {
 		t.Errorf("AbsPath(\"\") = %q, want empty", got)
 	}
-	if got := AbsPath("/a/b/"); got != "/a/b" {
+	if got := AbsPath("/a/b/"); got != absolute(t, "/a/b") {
 		t.Errorf("AbsPath(/a/b/) = %q, want /a/b", got)
 	}
 	if got := AbsPath("rel"); !filepath.IsAbs(got) {
@@ -500,4 +500,15 @@ buckets: extension "pdf" is in both "a" and "c"`
 	if err.Error() != want {
 		t.Errorf("Check() = %q, want %q", err, want)
 	}
+}
+
+// absolute returns path as the system writes it: on Windows, with a drive
+// letter and backslashes.
+func absolute(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
 }

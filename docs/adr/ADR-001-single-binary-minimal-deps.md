@@ -2,15 +2,17 @@
 
 **Status:** Accepted
 **Date:** 2026-04-21
+**Updated:** 2026-12-25 (Windows, per [#7](https://github.com/alcxyz/paperflow/issues/7))
+**History:** [replaced text](archive/ADR-001-single-binary-minimal-deps-history.md)
 **Applies to:** `go.mod`, build system
 
 ## Context
 
-Paperflow targets end-users who want a simple file organizer that integrates with Paperless-ngx. The tool needs to run on Linux and macOS across x86_64 and ARM64. Users should not need to install runtimes, manage virtual environments, or resolve dependency conflicts.
+Paperflow targets end-users who want a simple file organizer that integrates with Paperless-ngx. The tool needs to run on Linux and macOS across x86_64 and ARM64. Windows support is experimental until someone confirms it on a real desktop. Users should not need to install runtimes, manage virtual environments, or resolve dependency conflicts.
 
 ## Decision
 
-Build paperflow as a single statically-linked Go binary with only two external dependencies: `github.com/BurntSushi/toml` for config parsing and `github.com/fsnotify/fsnotify` for filesystem watching. All other functionality (HTTP client, service management, notifications) uses the Go standard library. CGO is disabled in release builds.
+Build paperflow as a single statically-linked Go binary with only three external dependencies: `github.com/BurntSushi/toml` for config parsing, `github.com/fsnotify/fsnotify` for filesystem watching and `golang.org/x/sys` for the Windows file ownership and access functions that the standard library lacks. fsnotify needs `golang.org/x/sys` in any case, so it adds no new module. All other functionality (HTTP client, service management, notifications) uses the Go standard library. CGO is disabled in release builds.
 
 ## Alternatives Considered
 

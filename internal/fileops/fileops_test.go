@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -216,6 +217,9 @@ func TestCopyFailsOnUnsearchableDir(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permissions are not enforced for root")
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not apply mode bits to directories")
+	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.pdf")
 	locked := filepath.Join(dir, "locked")
@@ -258,6 +262,9 @@ func TestCandidate(t *testing.T) {
 }
 
 func TestCopyPreservesPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows keeps only the read-only bit of a mode")
+	}
 	for _, mode := range []os.FileMode{0600, 0400, 0640, 0644, 0750} {
 		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
 			dir := t.TempDir()

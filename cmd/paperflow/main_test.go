@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -28,7 +29,9 @@ func TestParseArgs(t *testing.T) {
 		{"short version flag", []string{"-v"}, nil,
 			func(o *options) bool { return o.showVersion }},
 		{"default config path", []string{"watch"}, []string{"watch"},
-			func(o *options) bool { return strings.HasSuffix(o.configPath, "paperflow/config.toml") }},
+			func(o *options) bool {
+				return strings.HasSuffix(o.configPath, filepath.Join("paperflow", "config.toml"))
+			}},
 	}
 
 	for _, tt := range tests {
