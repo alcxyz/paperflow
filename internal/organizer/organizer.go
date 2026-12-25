@@ -91,6 +91,8 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	if o.shouldIngest(b, ext) {
 		if file, openErr = fileops.Open(path); openErr == nil {
 			defer func() { _ = file.Close() }()
+		} else if errors.Is(openErr, fileops.ErrInUse) {
+			return nil, fmt.Errorf("opening %s: %w", path, openErr)
 		}
 	}
 

@@ -5,8 +5,13 @@ package fileops
 import "os"
 
 // Open opens the file at path for reading. The file can still be moved or
-// removed while it is open.
+// removed while it is open. On Windows, it cannot be opened for writing.
 func Open(path string) (*os.File, error) {
+	return os.Open(path)
+}
+
+// openShared is Open for a file that can be open for writing.
+func openShared(path string) (*os.File, error) {
 	return os.Open(path)
 }
 

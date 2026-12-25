@@ -34,7 +34,7 @@ The document that is ingested is read from the copy, not from the original.
 
 - Reading the original again makes a cross-device move slower. File times and identities are not enough: a program can change a file and keep its size and time, and some file systems change identities on a rename.
 - If the original changes in the moment between the first two steps and the third, the older version is sorted and ingested too.
-- A program that keeps the original open can still write to it between the comparison and the removal, and loses that change, as it does with `mv`. No portable lock prevents this. The settle delay makes it unlikely.
+- On Linux and macOS, a program that keeps the original open can still write to it between the comparison and the removal, and loses that change, as it does with `mv`. No lock there prevents this, and the settle delay makes it unlikely. On Windows, no other program can write to the original from before the copy until the move and the ingestion are done.
 - Same-device moves remain atomic and instantaneous.
 - Cross-device moves are not atomic: a crash during copy leaves both source and partial destination. This is acceptable because paperflow operates on non-critical files (documents being organized, not database transactions). A crash while the files are compared leaves the original as a hidden `.paperflow-*.tmp` file in the source directory, and the complete copy in its sorted place but not ingested. For a large file on a slow share this can take as long as reading both.
 - Extended attributes, ACLs, and hardlinks are not preserved on cross-device moves. Standard file permissions are preserved.

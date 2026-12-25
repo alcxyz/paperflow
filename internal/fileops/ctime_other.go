@@ -8,6 +8,6 @@ import (
 )
 
 // changeTime returns the modification time: the time of the last change of any
-// kind is not available here. On Windows, a file that a program has open for
-// writing can normally not be moved in the first place.
+// kind is not available here. On Windows, Open keeps other programs from
+// changing the file at all.
 func changeTime(info fs.FileInfo) time.Time { return info.ModTime() }
