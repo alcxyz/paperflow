@@ -1,9 +1,11 @@
 package config
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -222,6 +224,29 @@ func TestLoadToken(t *testing.T) {
 	}
 	if token != "test-token" {
 		t.Errorf("token = %q, want test-token", token)
+	}
+}
+
+// A service has no visible standard error, so the warning belongs in the log.
+func TestLoadTokenLogsLooseAccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits do not open a file to others on Windows")
+	}
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokenPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	if _, err := LoadToken(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logged.String(), "warning: token file") {
+		t.Errorf("log = %q, want a warning", logged.String())
 	}
 }
 

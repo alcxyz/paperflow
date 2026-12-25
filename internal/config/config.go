@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -213,7 +214,7 @@ func LoadToken(path string) (string, error) {
 		return "", err
 	}
 	if _, err := CheckTokenAccess(path); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+		log.Printf("warning: %v", err)
 	}
 
 	return strings.TrimSpace(string(data)), nil
