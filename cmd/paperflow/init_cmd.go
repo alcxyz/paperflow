@@ -195,7 +195,14 @@ func writeTokenFile(path, token string) error {
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 
-	_, err = tmp.WriteString(token + "\n")
+	// Some file systems, such as exFAT, accept the access settings and ignore
+	// them. Check before the token is in the file.
+	if _, err = config.CheckTokenAccess(tmp.Name()); err != nil {
+		err = fmt.Errorf("%s cannot protect the token, keep it elsewhere and set --paperless-token-file: %w", filepath.Dir(path), err)
+	}
+	if err == nil {
+		_, err = tmp.WriteString(token + "\n")
+	}
 	if err == nil {
 		err = tmp.Sync()
 	}
