@@ -38,6 +38,14 @@ func TestWriteTokenFile(t *testing.T) {
 	}
 }
 
+func writeTokenFile(path, token string) error {
+	tmp, err := prepareToken(path, token)
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func assertSyntheticToken(t *testing.T, path string) {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -130,8 +138,38 @@ func TestWriteTokenFileReplacesHardLink(t *testing.T) {
 }
 
 func TestRunInitReplacesToken(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
+	path := setUpToken(t)
+	if err := runInitForAPI(t); err != nil {
+		t.Fatal(err)
+	}
+	assertSyntheticToken(t, path)
+}
+
+// The earlier token must not end up beside the address of another server.
+func TestRunInitTokenFailureKeepsConfig(t *testing.T) {
+	path := setUpToken(t)
+	target := filepath.Join(t.TempDir(), "token")
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+	const before = `paperless_url = "https://earlier.example.com"`
+	writeFile(t, config.DefaultConfigPath(), before)
+
+	if err := runInitForAPI(t); err == nil {
+		t.Fatal("init should report that it cannot replace the token")
+	}
+	if got := readLog(t, config.DefaultConfigPath()); got != before {
+		t.Errorf("config was changed to:\n%s", got)
+	}
+}
+
+// setUpToken creates an earlier token and returns its path.
+func setUpToken(t *testing.T) string {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	path := config.DefaultTokenPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
@@ -139,8 +177,18 @@ func TestRunInitReplacesToken(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old synthetic value"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	inputPath := filepath.Join(dir, "input")
-	if err := os.WriteFile(inputPath, []byte("\napi\nhttps://paperless.example.com\nnew synthetic value\n"), 0600); err != nil {
+	return path
+}
+
+// runInitForAPI answers init's questions with API ingestion.
+func runInitForAPI(t *testing.T) error {
+	t.Helper()
+	answers := "\napi\nhttps://paperless.example.com\nnew synthetic value\n"
+	if fileExists(config.DefaultConfigPath()) {
+		answers = "y\n" + answers
+	}
+	inputPath := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(inputPath, []byte(answers), 0600); err != nil {
 		t.Fatal(err)
 	}
 	input, err := os.Open(inputPath)
@@ -149,12 +197,9 @@ func TestRunInitReplacesToken(t *testing.T) {
 	}
 	original := os.Stdin
 	os.Stdin = input
-	t.Cleanup(func() {
+	defer func() {
 		os.Stdin = original
 		_ = input.Close()
-	})
-	if err := runInit(&options{configPath: config.DefaultConfigPath()}); err != nil {
-		t.Fatal(err)
-	}
-	assertSyntheticToken(t, path)
+	}()
+	return runInit(&options{configPath: config.DefaultConfigPath()})
 }

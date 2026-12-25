@@ -139,19 +139,30 @@ func runInit(opts *options) error {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
 
+	// Prepare the token before the config names a new server, so that a failure
+	// does not leave an earlier token to be sent there.
+	tokenPath, tokenTemp := config.DefaultTokenPath(), ""
+	if token != "" {
+		if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+			return fmt.Errorf("creating token directory: %w", err)
+		}
+		var err error
+		if tokenTemp, err = prepareToken(tokenPath, token); err != nil {
+			return fmt.Errorf("writing token: %w", err)
+		}
+		defer func() { _ = os.Remove(tokenTemp) }()
+	}
+
 	// Write config file.
 	if err := os.WriteFile(configPath, []byte(b.String()), 0644); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
 	fmt.Printf("Config written to %s\n", configPath)
 
-	// Write token file if API mode.
-	if token != "" {
-		tokenPath := config.DefaultTokenPath()
-		if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
-			return fmt.Errorf("creating token directory: %w", err)
-		}
-		if err := writeTokenFile(tokenPath, token); err != nil {
+	if tokenTemp != "" {
+		if err := os.Rename(tokenTemp, tokenPath); err != nil {
+			// The earlier token is for the earlier server.
+			_ = os.Remove(tokenPath)
 			return fmt.Errorf("writing token: %w", err)
 		}
 		fmt.Printf("Token written to %s\n", tokenPath)
@@ -170,31 +181,30 @@ func tomlList(values []string) string {
 	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
-// writeTokenFile replaces a regular, current-user-owned destination with a
-// complete owner-only file. Renaming leaves any other hard links unchanged.
-func writeTokenFile(path, token string) error {
+// prepareToken writes token to a complete owner-only file beside path and
+// returns its name, to be renamed to path. That leaves any other hard links
+// unchanged. An existing path must be a regular file of the current user.
+func prepareToken(path, token string) (string, error) {
 	info, err := os.Lstat(path)
 	if err == nil {
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("token destination is not a regular file: %s", path)
+			return "", fmt.Errorf("token destination is not a regular file: %s", path)
 		}
 		owned, err := ownedByCurrentUser(path, info)
 		if err != nil {
-			return fmt.Errorf("checking the owner of the token destination: %w", err)
+			return "", fmt.Errorf("checking the owner of the token destination: %w", err)
 		}
 		if !owned {
-			return fmt.Errorf("token destination is not owned by the current user: %s", path)
+			return "", fmt.Errorf("token destination is not owned by the current user: %s", path)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
 
 	tmp, err := createPrivateTemp(filepath.Dir(path), ".paperflow-token-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-
 	// Some file systems, such as exFAT, accept the access settings and ignore
 	// them. Check before the token is in the file.
 	if _, err = config.CheckTokenAccess(tmp.Name()); err != nil {
@@ -210,7 +220,8 @@ func writeTokenFile(path, token string) error {
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		_ = os.Remove(tmp.Name())
+		return "", err
 	}
-	return os.Rename(tmp.Name(), path)
+	return tmp.Name(), nil
 }
