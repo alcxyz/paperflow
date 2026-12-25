@@ -7,6 +7,7 @@ package fileops
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -35,7 +36,7 @@ var (
 // Move moves src to dst, or to a free variant of dst if that name is taken,
 // and returns the final path. If src cannot be renamed (for example across
 // filesystems), it is copied and then removed. If src changes while it is
-// copied, nothing is moved and the error is errChanged.
+// copied, nothing is moved and the error is ErrChanged.
 func Move(src, dst string) (string, error) {
 	path, err := renameUnique(src, dst)
 	if err == nil || !copyCanHelp(err) {
@@ -69,7 +70,7 @@ func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 		return "", nil, err
 	}
 
-	path, renamed, err := placeFile(src, dst)
+	path, renamed, err := placeFile(src, dst, nil)
 	if err != nil && !copyCanHelp(err) {
 		return "", nil, err
 	}
@@ -95,11 +96,9 @@ func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 // from src, as described by renamed, was put at path by something else and
 // stays there. It returns err with what happened to the file.
 func putBack(path, src string, renamed fs.FileInfo, err error) error {
-	info, statErr := os.Lstat(path)
-	if statErr != nil || !os.SameFile(info, renamed) {
+	if _, _, restoreErr := placeFile(path, src, renamed); errors.Is(restoreErr, errOtherFile) {
 		return fmt.Errorf("%w, and %s is another file", err, path)
-	}
-	if _, restoreErr := renameUnique(path, src); restoreErr != nil {
+	} else if restoreErr != nil {
 		// Not wrapped: ErrInUse would say that nothing was moved.
 		return fmt.Errorf("%w, and the other file is kept as %s: %v", err, path, restoreErr)
 	}
@@ -179,7 +178,7 @@ func moveCopy(in *os.File, dst string) (string, *os.File, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	copied, err := copyToTemp(in, filepath.Dir(dst))
+	copied, sum, err := copyToTemp(in, filepath.Dir(dst))
 	if err != nil {
 		return "", nil, err
 	}
@@ -194,7 +193,7 @@ func moveCopy(in *os.File, dst string) (string, *os.File, error) {
 		return "", nil, err
 	}
 
-	err = removeOriginal(src, copied)
+	err = removeOriginal(src, sum)
 	if errors.Is(err, fs.ErrNotExist) {
 		// An overlapping move may have taken it, and hands it on.
 		_ = copied.Close()
@@ -206,8 +205,8 @@ func moveCopy(in *os.File, dst string) (string, *os.File, error) {
 	return path, copied, nil
 }
 
-// checkUnchanged returns errChanged if the file at path no longer has the size
-// and modification time in before.
+// checkUnchanged returns ErrChanged if the file at path may have changed since
+// before.
 func checkUnchanged(path string, before fs.FileInfo) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -216,8 +215,9 @@ func checkUnchanged(path string, before fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() != before.Size() || !info.ModTime().Equal(before.ModTime()) {
-		return fmt.Errorf("%s: %w", path, errChanged)
+	if !info.Mode().IsRegular() || info.Size() != before.Size() ||
+		!info.ModTime().Equal(before.ModTime()) || !changeTime(info).Equal(changeTime(before)) {
+		return fmt.Errorf("%s: %w", path, ErrChanged)
 	}
 	return nil
 }
@@ -228,7 +228,7 @@ func checkUnchanged(path string, before fs.FileInfo) error {
 // temporary file in dst's directory and renamed into
 // place, so anything watching that directory never sees a partial file.
 func Copy(in *os.File, dst string) (string, error) {
-	copied, err := copyToTemp(in, filepath.Dir(dst))
+	copied, _, err := copyToTemp(in, filepath.Dir(dst))
 	if err != nil {
 		return "", err
 	}
@@ -242,18 +242,21 @@ func Copy(in *os.File, dst string) (string, error) {
 	return path, nil
 }
 
-// removeOriginal removes the file at path if it has the same content as copied.
+// removeOriginal removes the file at path if its content has the checksum sum.
+// The checksum is that of the original when it was copied: the copy itself may
+// have been changed since by a program that works on sorted files.
+//
 // A file that replaced it between checking and removing it by name would be
 // lost, so it is first renamed to a private hidden name. A file with another
 // content is put back, which also makes a watcher of the directory see it as
 // new. The error is fs.ErrNotExist only if there was no file at path.
-func removeOriginal(path string, copied *os.File) error {
+func removeOriginal(path string, sum [sha256.Size]byte) error {
 	claimed, err := claim(path)
 	if err != nil {
 		return fmt.Errorf("the original stays: %w", err)
 	}
 
-	if err := checkSame(claimed, copied); err != nil {
+	if err := checkSum(claimed, sum); err != nil {
 		if _, restoreErr := renameUnique(claimed, path); restoreErr != nil {
 			return fmt.Errorf("the original is kept as %s: %v, %v", claimed, err, restoreErr)
 		}
@@ -265,24 +268,45 @@ func removeOriginal(path string, copied *os.File) error {
 	return nil
 }
 
-// checkSame returns errChanged unless the file at path has the same content as
-// copied and did not change while they were compared.
-func checkSame(path string, copied *os.File) error {
+// checkSum returns ErrChanged unless the content of the file at path has the
+// checksum sum and did not change while it was read.
+func checkSum(path string, sum [sha256.Size]byte) error {
+	var err error
+	// Some network file systems report the times of a renamed file late, which
+	// looks like a change.
+	for range 3 {
+		var got [sha256.Size]byte
+		if got, err = readSum(path); err == nil && got != sum {
+			return ErrChanged
+		}
+		if !errors.Is(err, ErrChanged) {
+			return err
+		}
+	}
+	return err
+}
+
+// readSum returns the checksum of the regular file at path. It returns
+// ErrChanged if the file changed while it was read.
+func readSum(path string) (sum [sha256.Size]byte, err error) {
 	before, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return sum, err
 	}
 	if !before.Mode().IsRegular() {
-		return errChanged
+		return sum, ErrChanged
 	}
-	same, err := sameContent(path, copied)
+	file, err := Open(path)
 	if err != nil {
-		return err
+		return sum, err
 	}
-	if !same {
-		return errChanged
+	defer func() { _ = file.Close() }()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return sum, err
 	}
-	return checkUnchanged(path, before)
+	hash.Sum(sum[:0])
+	return sum, checkUnchanged(path, before)
 }
 
 // claim renames path to an unused hidden name in the same directory and
@@ -305,18 +329,19 @@ func claim(path string) (string, error) {
 	return "", fmt.Errorf("claiming %s: too many collisions", path)
 }
 
-// copyToTemp copies in into a new hidden temporary file in dir and returns that
-// file, open for reading from its start. It reads all of in without moving its
-// read position.
-func copyToTemp(in *os.File, dir string) (*os.File, error) {
+// copyToTemp copies in into a new hidden temporary file in dir. It returns that
+// file, open for reading from its start, and the checksum of what was read. It
+// reads all of in without moving its read position.
+func copyToTemp(in *os.File, dir string) (*os.File, [sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
 	info, err := in.Stat()
 	if err != nil {
-		return nil, err
+		return nil, sum, err
 	}
 
 	tmp, err := createTemp(dir)
 	if err != nil {
-		return nil, err
+		return nil, sum, err
 	}
 	tmpPath := tmp.Name()
 
@@ -324,7 +349,9 @@ func copyToTemp(in *os.File, dir string) (*os.File, error) {
 	// so that the file can be renamed meanwhile.
 	copied, err := Open(tmpPath)
 	if err == nil {
-		_, err = io.Copy(tmp, io.NewSectionReader(in, 0, math.MaxInt64))
+		hash := sha256.New()
+		_, err = io.Copy(io.MultiWriter(tmp, hash), io.NewSectionReader(in, 0, math.MaxInt64))
+		hash.Sum(sum[:0])
 	}
 	// Permission preservation is required; a mode error fails the copy.
 	if err == nil {
@@ -338,11 +365,11 @@ func copyToTemp(in *os.File, dir string) (*os.File, error) {
 			_ = copied.Close()
 		}
 		_ = os.Remove(tmpPath)
-		return nil, err
+		return nil, sum, err
 	}
 	// Timestamp preservation is best effort after the required mode update.
 	_ = os.Chtimes(tmpPath, time.Now(), info.ModTime())
-	return copied, nil
+	return copied, sum, nil
 }
 
 // createTemp creates a new owner-only hidden file in dir.
@@ -372,20 +399,26 @@ var ErrInUse = errors.New("in use by another program")
 // ErrMoved reports that a path no longer names the file that was opened there.
 var ErrMoved = errors.New("no longer the file that was opened")
 
-// errChanged reports that a file changed or was replaced while it was copied.
-var errChanged = errors.New("changed while it was copied")
+// errOtherFile reports that a path names another file than expected.
+var errOtherFile = errors.New("another file")
+
+// ErrChanged reports that a file changed or was replaced while it was copied.
+// It was not moved. The change may not cause an event for a watcher, for example
+// if only a time was set.
+var ErrChanged = errors.New("changed while it was copied")
 
 // renameUnique renames src to the first name derived from dst that does not
 // exist and returns that name. A rename keeps Paperless-ngx's inotify
 // consumer informed (IN_MOVED_TO), unlike a hard link.
 func renameUnique(src, dst string) (string, error) {
-	path, _, err := placeFile(src, dst)
+	path, _, err := placeFile(src, dst, nil)
 	return path, err
 }
 
 // placeFile implements renameUnique and also describes the file at src as it was
-// right before the rename.
-func placeFile(src, dst string) (string, fs.FileInfo, error) {
+// right before the rename. If want is not nil, any other file at src stays there
+// and gives errOtherFile.
+func placeFile(src, dst string, want fs.FileInfo) (string, fs.FileInfo, error) {
 	placeMu.Lock()
 	defer placeMu.Unlock()
 
@@ -401,6 +434,9 @@ func placeFile(src, dst string) (string, fs.FileInfo, error) {
 			// Windows can leave reading the identity to the first comparison, by
 			// which time another file can have the name src.
 			_ = os.SameFile(info, info)
+			if want != nil && !os.SameFile(info, want) {
+				return "", nil, errOtherFile
+			}
 			err = os.Rename(src, path)
 			if inUse(err) {
 				return "", nil, fmt.Errorf("%w: %w", ErrInUse, err)
