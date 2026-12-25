@@ -53,7 +53,7 @@ func serviceInstall(opts *options) error {
 	case "darwin":
 		return installLaunchd(exePath, extraFlags)
 	default:
-		return fmt.Errorf("service install not supported on %s", runtime.GOOS)
+		return installTask(exePath, extraFlags)
 	}
 }
 
@@ -65,9 +65,9 @@ func serviceFlags(fs *flag.FlagSet) []string {
 	fs.Visit(func(f *flag.Flag) {
 		value := f.Value.String()
 		switch f.Name {
-		case "version", "v":
+		case "version", "v", "stop-event":
 			return
-		case "watch", "ingest-dir", "ingest-archive-dir", "paperless-token-file", "config":
+		case "watch", "ingest-dir", "ingest-archive-dir", "paperless-token-file", "config", "log-file":
 			value = config.AbsPath(value)
 		}
 
@@ -89,7 +89,7 @@ func serviceUninstall() error {
 	case "darwin":
 		return uninstallLaunchd()
 	default:
-		return fmt.Errorf("service uninstall not supported on %s", runtime.GOOS)
+		return uninstallTask()
 	}
 }
 
@@ -100,7 +100,7 @@ func serviceStatus() error {
 	case "darwin":
 		return showStatus("launchctl", "list", launchdLabel)
 	default:
-		return fmt.Errorf("service status not supported on %s", runtime.GOOS)
+		return showTask()
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,5 +86,45 @@ func TestPrintUsageListsFlags(t *testing.T) {
 func TestTomlList(t *testing.T) {
 	if got := tomlList([]string{"pdf", "~$*"}); got != `["pdf", "~$*"]` {
 		t.Errorf("tomlList = %s", got)
+	}
+}
+
+func TestOpenLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "paperflow.log")
+	for _, line := range []string{"first\n", "second\n"} {
+		file, err := openLog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString(line); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readLog(t, path); got != "first\nsecond\n" {
+		t.Errorf("log = %q, want both lines", got)
+	}
+
+	if err := os.Truncate(path, maxLogSize+1); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+	if readLog(t, path) != "" || !fileExists(path+".old") {
+		t.Error("a large log should be set aside")
+	}
+}
+
+func TestRunWatchLogsToFile(t *testing.T) {
+	home := isolate(t)
+	path := filepath.Join(home, "paperflow.log")
+	code, _ := capture(t, "", "watch", "--watch", filepath.Join(home, "missing"), "--no-notify", "--log-file", path)
+	if code != 1 || !strings.Contains(readLog(t, path), "error: watching") {
+		t.Errorf("watch = %d, log:\n%s", code, readLog(t, path))
 	}
 }

@@ -45,6 +45,9 @@ type Watcher struct {
 	notifier  *notify.Notifier
 	archiver  *ingest.Archiver
 
+	// signals ends Run when it receives a signal.
+	signals chan os.Signal
+
 	settleDelay       time.Duration
 	rootCheckInterval time.Duration
 	inUseRetry        time.Duration
@@ -94,6 +97,7 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		organizer:         organizer.NewOrganizer(cfg, ingester),
 		notifier:          notify.NewNotifier(cfg),
 		archiver:          archiver,
+		signals:           make(chan os.Signal, 1),
 		settleDelay:       settleDelay,
 		rootCheckInterval: defaultRootCheckInterval,
 		inUseRetry:        defaultInUseRetry,
@@ -129,23 +133,16 @@ func (w *Watcher) Run() error {
 
 	// Verify Paperless API authentication on startup.
 	if w.config.Ingest == config.IngestAPI {
-		const maxRetries = 3
-		var lastErr error
-		for attempt := 1; attempt <= maxRetries; attempt++ {
-			log.Printf("checking Paperless API connection (attempt %d/%d)...", attempt, maxRetries)
-			lastErr = ingest.CheckAPI(w.config.PaperlessURL, w.config.Token)
-			if lastErr == nil {
-				break
+		checked := make(chan error, 1)
+		go func() { checked <- w.checkAPI() }()
+		select {
+		case err := <-checked:
+			if err != nil {
+				return err
 			}
-			if attempt == 1 {
-				w.notifier.SendOnce("api", []string{w.config.PaperlessURL, w.config.Token}, "Startup issue", fmt.Sprintf("API auth failed, retrying: %v", lastErr))
-			}
-			if attempt < maxRetries {
-				time.Sleep(time.Duration(attempt) * retryDelay)
-			}
-		}
-		if lastErr != nil {
-			return fmt.Errorf("paperless API check failed after %d attempts: %w", maxRetries, lastErr)
+		case <-w.signals: // from Stop
+			log.Println("shutting down...")
+			return nil
 		}
 		w.notifier.Resolve("api")
 		log.Printf("Paperless API authenticated successfully")
@@ -160,21 +157,48 @@ func (w *Watcher) Run() error {
 	}
 	w.notifier.Send("Started", fmt.Sprintf("Watching %s (%s)", w.watchDir, mode))
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(w.signals, syscall.SIGINT, syscall.SIGTERM)
 
 	rootCheck := time.NewTicker(w.rootCheckInterval)
 	defer rootCheck.Stop()
 	rootLost := func() bool { return w.rootReplaced() || len(fsw.WatchList()) == 0 }
 
-	err = w.loop(fsw.Events, fsw.Errors, sigCh, rootCheck.C, rootLost)
-	signal.Stop(sigCh)
+	err = w.loop(fsw.Events, fsw.Errors, w.signals, rootCheck.C, rootLost)
+	signal.Stop(w.signals)
 	if err != nil {
 		log.Printf("stopping: %v", err)
 		w.notifier.Send("Stopped watching", err.Error())
 	}
 	w.shutdown()
 	return err
+}
+
+// checkAPI verifies the Paperless API connection and token, with a few attempts.
+func (w *Watcher) checkAPI() error {
+	const maxRetries = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		log.Printf("checking Paperless API connection (attempt %d/%d)...", attempt, maxRetries)
+		lastErr = ingest.CheckAPI(w.config.PaperlessURL, w.config.Token)
+		if lastErr == nil {
+			return nil
+		}
+		if attempt == 1 {
+			w.notifier.SendOnce("api", []string{w.config.PaperlessURL, w.config.Token}, "Startup issue", fmt.Sprintf("API auth failed, retrying: %v", lastErr))
+		}
+		if attempt < maxRetries {
+			time.Sleep(time.Duration(attempt) * retryDelay)
+		}
+	}
+	return fmt.Errorf("paperless API check failed after %d attempts: %w", maxRetries, lastErr)
+}
+
+// Stop makes Run finish as it does after SIGTERM. It does not wait for that.
+func (w *Watcher) Stop() {
+	select {
+	case w.signals <- syscall.SIGTERM:
+	default: // already stopping
+	}
 }
 
 // loop handles events until a signal arrives (nil) or the watched directory is

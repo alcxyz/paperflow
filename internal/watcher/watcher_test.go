@@ -2,6 +2,8 @@ package watcher
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -529,5 +531,47 @@ func TestRetryLater(t *testing.T) {
 	w.retryLater(path)
 	if len(w.pending) != 0 || !exists(path) {
 		t.Error("nothing should be scheduled after a shutdown")
+	}
+}
+
+func TestStop(t *testing.T) {
+	w := testWatcher(t, t.TempDir())
+	w.Stop()
+	w.Stop()
+	done := make(chan error, 1)
+	go func() { done <- w.Run() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+func TestStop_DuringAPICheck(t *testing.T) {
+	asked, release := make(chan struct{}, 1), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		asked <- struct{}{}
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	w := testWatcher(t, t.TempDir())
+	w.config.Ingest = config.IngestAPI
+	w.config.PaperlessURL = server.URL
+	done := make(chan error, 1)
+	go func() { done <- w.Run() }()
+	<-asked
+	w.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
 	}
 }
