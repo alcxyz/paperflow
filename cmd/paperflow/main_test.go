@@ -128,3 +128,23 @@ func TestRunWatchLogsToFile(t *testing.T) {
 		t.Errorf("watch = %d, log:\n%s", code, readLog(t, path))
 	}
 }
+
+// Every log line would be a change to the log, which would be sorted.
+func TestRunWatchRejectsLogInWatchDir(t *testing.T) {
+	home := isolate(t)
+	watchDir := filepath.Join(home, "inbox")
+	if err := os.Mkdir(watchDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, "linked.log")
+	paths := []string{filepath.Join(watchDir, "paperflow.log")}
+	if err := os.Symlink(paths[0], link); err == nil {
+		paths = append(paths, link)
+	}
+	for _, path := range paths {
+		code, out := capture(t, "", "watch", "--watch", watchDir, "--no-notify", "--dry-run", "--log-file", path)
+		if code != 1 || !strings.Contains(out, "must not be in the watch directory") {
+			t.Errorf("watch with log %s = %d:\n%s", path, code, out)
+		}
+	}
+}

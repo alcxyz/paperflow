@@ -276,15 +276,15 @@ func (c *Config) Check() error {
 		// Files archived in ingest_dir would be consumed again by Paperless.
 		if c.IngestDir == "" {
 			errs = append(errs, errors.New("ingest_dir: must be set for directory ingestion"))
-		} else if sameDir(c.IngestDir, c.WatchDir) {
+		} else if SameDir(c.IngestDir, c.WatchDir) {
 			errs = append(errs, errors.New("ingest_dir: must differ from watch_dir"))
 		}
 		if c.IngestArchiveDir != "" {
 			errs = append(errs, checkDuration("ingest_archive_after", c.IngestArchiveAfter))
-			if sameDir(c.IngestArchiveDir, c.WatchDir) {
+			if SameDir(c.IngestArchiveDir, c.WatchDir) {
 				errs = append(errs, errors.New("ingest_archive_dir: must differ from watch_dir"))
 			}
-			if sameDir(c.IngestArchiveDir, c.IngestDir) {
+			if SameDir(c.IngestArchiveDir, c.IngestDir) {
 				errs = append(errs, errors.New("ingest_archive_dir: must differ from ingest_dir"))
 			}
 		}
@@ -336,10 +336,10 @@ func checkBuckets(buckets map[string][]string) []error {
 	return errs
 }
 
-// sameDir reports whether a and b name the same directory, also through
+// SameDir reports whether a and b name the same directory, also through
 // symbolic links or, for existing directories, any other alias. Neither has to
 // exist yet.
-func sameDir(a, b string) bool {
+func SameDir(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}

@@ -192,6 +192,14 @@ func openLog(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 }
 
+// realPath resolves symbolic links in the path of an existing file.
+func realPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
 func watch(opts *options) error {
 	cfg, err := config.LoadConfig(opts.configPath, opts.overrides)
 	if err != nil {
@@ -199,6 +207,10 @@ func watch(opts *options) error {
 	}
 	if err := cfg.Check(); err != nil {
 		return fmt.Errorf("invalid configuration (run 'paperflow validate' for details):\n%w", err)
+	}
+	// Each line written to the log would make it a changed file to sort.
+	if opts.logFile != "" && config.SameDir(filepath.Dir(realPath(config.AbsPath(opts.logFile))), cfg.WatchDir) {
+		return fmt.Errorf("the log file must not be in the watch directory %s", cfg.WatchDir)
 	}
 
 	w, err := watcher.NewWatcher(cfg)

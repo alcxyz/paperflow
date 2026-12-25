@@ -206,7 +206,7 @@ Flags override config values for a single run. They may appear before or after t
 | `--paperless-url` | Paperless-ngx base URL (for API ingestion) |
 | `--paperless-token-file` | Path to file containing Paperless API token |
 | `--config` | Path to config file (default: `$XDG_CONFIG_HOME/paperflow/config.toml`) |
-| `--log-file` | Append the log of `watch` to a file. At a start, a log over 10 MiB is renamed to `<file>.old` |
+| `--log-file` | Append the log of `watch` to a file. At a start, a log over 10 MiB is renamed to `<file>.old`. The file must not be directly in the watch directory |
 | `--no-notify` | Disable notifications for this run |
 | `--dry-run` | Log what would happen without moving or ingesting files |
 | `--version`, `-v` | Print the version and exit |
