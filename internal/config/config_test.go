@@ -389,6 +389,28 @@ func TestCheck(t *testing.T) {
 			c.Ingest = IngestAPI
 			c.PaperlessURL = "https://paperless.example.com"
 		}, true},
+		{"archive dir is watch dir", func(c *Config) {
+			c.Ingest = IngestDirectory
+			c.IngestArchiveDir = c.WatchDir
+		}, true},
+		{"archive dir is ingest dir", func(c *Config) {
+			c.Ingest = IngestDirectory
+			c.IngestArchiveDir = c.IngestDir
+		}, true},
+		{"separate archive dir", func(c *Config) {
+			c.Ingest = IngestDirectory
+			c.IngestArchiveDir = "/archive"
+		}, false},
+		{"unused dirs may match", func(c *Config) {
+			c.IngestDir = c.WatchDir
+			c.IngestArchiveDir = c.WatchDir
+		}, false},
+		{"extension in two buckets", func(c *Config) {
+			c.Buckets = map[string][]string{"pdf": {"pdf"}, "scans": {"tiff", "PDF"}}
+		}, true},
+		{"extension twice in one bucket", func(c *Config) {
+			c.Buckets = map[string][]string{"pdf": {"pdf", "PDF"}}
+		}, false},
 		{"bad exclude pattern", func(c *Config) { c.Exclude.Patterns = []string{"[abc"} }, true},
 		{"bad exclude pattern after star", func(c *Config) { c.Exclude.Patterns = []string{"invoice*["} }, true},
 		{"star inside class", func(c *Config) { c.Exclude.Patterns = []string{"a[*]b*", "~$*", "\\*.tmp"} }, false},
@@ -414,5 +436,68 @@ func TestAbsPath(t *testing.T) {
 	}
 	if got := AbsPath("rel"); !filepath.IsAbs(got) {
 		t.Errorf("AbsPath(rel) = %q, want absolute", got)
+	}
+}
+
+func TestCheckRecognizesDirectoryAliases(t *testing.T) {
+	base := t.TempDir()
+	inbox := filepath.Join(base, "inbox")
+	if err := os.Mkdir(inbox, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inbox, filepath.Join(base, "inbox-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(base, "base-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("consume", filepath.Join(base, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop-link", filepath.Join(base, "loop-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name            string
+		ingest, archive string
+		wantErr         bool
+	}{
+		{"linked ingest dir", "inbox-link", "", true},
+		{"ingest dir below a linked parent", "base-link/inbox", "", true},
+		{"linked archive dir", "consume", "inbox-link", true},
+		{"missing dirs below a linked parent", "consume", "base-link/consume", true},
+		{"link to a missing dir", "consume", "dangling-link", true},
+		{"link to itself", "consume", "loop-link", false},
+		{"separate dirs", "consume", "base-link/archive", false},
+		{"ingest dir inside watch dir", "inbox/consume", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Ingest = IngestDirectory
+			cfg.WatchDir = inbox
+			cfg.IngestDir = filepath.Join(base, tt.ingest)
+			if tt.archive != "" {
+				cfg.IngestArchiveDir = filepath.Join(base, tt.archive)
+			}
+			if err := cfg.Check(); (err != nil) != tt.wantErr {
+				t.Errorf("Check() = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckNamesBothBuckets(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Buckets = map[string][]string{"b": {"Pdf"}, "a": {"pdf"}, "c": {"PDF"}}
+	err := cfg.Check()
+	if err == nil {
+		t.Fatal("Check accepted an extension in three buckets")
+	}
+	want := `buckets: extension "pdf" is in both "a" and "b"
+buckets: extension "pdf" is in both "a" and "c"`
+	if err.Error() != want {
+		t.Errorf("Check() = %q, want %q", err, want)
 	}
 }

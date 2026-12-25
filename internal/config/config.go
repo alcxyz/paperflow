@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -239,7 +240,8 @@ func setIfNotEmpty(dst *string, value string) {
 }
 
 // Check reports settings that would keep paperflow from running correctly.
-// It does not touch the filesystem or network. Multiple problems are joined.
+// It reads the filesystem only to recognize different names for the same
+// directory, and does not use the network. Multiple problems are joined.
 func (c *Config) Check() error {
 	var errs []error
 
@@ -252,14 +254,21 @@ func (c *Config) Check() error {
 	switch c.Ingest {
 	case IngestNone:
 	case IngestDirectory:
-		switch c.IngestDir {
-		case "":
+		// Files paperflow puts in watch_dir would be sorted and ingested again.
+		// Files archived in ingest_dir would be consumed again by Paperless.
+		if c.IngestDir == "" {
 			errs = append(errs, errors.New("ingest_dir: must be set for directory ingestion"))
-		case c.WatchDir:
+		} else if sameDir(c.IngestDir, c.WatchDir) {
 			errs = append(errs, errors.New("ingest_dir: must differ from watch_dir"))
 		}
 		if c.IngestArchiveDir != "" {
 			errs = append(errs, checkDuration("ingest_archive_after", c.IngestArchiveAfter))
+			if sameDir(c.IngestArchiveDir, c.WatchDir) {
+				errs = append(errs, errors.New("ingest_archive_dir: must differ from watch_dir"))
+			}
+			if sameDir(c.IngestArchiveDir, c.IngestDir) {
+				errs = append(errs, errors.New("ingest_archive_dir: must differ from ingest_dir"))
+			}
 		}
 	case IngestAPI:
 		if u, err := url.Parse(c.PaperlessURL); err != nil || u.Scheme == "" || u.Host == "" {
@@ -272,6 +281,8 @@ func (c *Config) Check() error {
 		errs = append(errs, fmt.Errorf("ingest: unknown method %q (must be directory, api, or none)", c.Ingest))
 	}
 
+	errs = append(errs, checkBuckets(c.Buckets)...)
+
 	for _, pattern := range c.Exclude.Patterns {
 		if err := checkPattern(pattern); err != nil {
 			errs = append(errs, fmt.Errorf("exclude: invalid pattern %q: %w", pattern, err))
@@ -279,6 +290,71 @@ func (c *Config) Check() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// checkBuckets reports extensions that belong to more than one bucket. Files
+// with such an extension would be sorted into either bucket at random.
+// Extensions are compared as bucket.GetBucket matches them.
+func checkBuckets(buckets map[string][]string) []error {
+	names := make([]string, 0, len(buckets))
+	for name := range buckets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var errs []error
+	owner := make(map[string]string)
+	for _, name := range names {
+		for _, ext := range buckets[name] {
+			ext = strings.ToLower(ext)
+			first, ok := owner[ext]
+			if !ok {
+				owner[ext] = name
+			} else if first != name {
+				errs = append(errs, fmt.Errorf("buckets: extension %q is in both %q and %q", ext, first, name))
+			}
+		}
+	}
+	return errs
+}
+
+// sameDir reports whether a and b name the same directory, also through
+// symbolic links or, for existing directories, any other alias. Neither has to
+// exist yet.
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if resolvePath(a) == resolvePath(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// resolvePath resolves symbolic links in path, including those to a target that
+// does not exist yet.
+func resolvePath(path string) string {
+	const maxLinks = 40
+	return resolveLinks(path, maxLinks)
+}
+
+func resolveLinks(path string, maxLinks int) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	if target, err := os.Readlink(path); err == nil && maxLinks > 0 {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		return resolveLinks(target, maxLinks-1)
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolveLinks(parent, maxLinks), filepath.Base(path))
 }
 
 // checkPattern reports whether pattern is a valid filepath.Match pattern.

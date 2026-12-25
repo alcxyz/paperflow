@@ -145,6 +145,7 @@ images = ["jpg", "jpeg", "png", "gif", "webp", "tiff", "tif"]
 docx   = ["docx", "doc", "odt", "rtf"]
 xlsx   = ["xlsx", "xls", "ods"]
 # Files not matching any bucket go to "misc/"
+# Each extension may belong to only one bucket (case is ignored)
 
 [ingest_types]
 # Which file types are eligible for Paperless ingestion
@@ -245,6 +246,8 @@ Manages the system service:
 
 Loads the config (including environment variables and flags) and verifies that:
 - Settings are valid (ingest method, durations, exclude patterns, Paperless URL)
+- No extension belongs to more than one bucket
+- The watch, ingest and archive directories are different directories, also through symbolic links
 - Watch directory exists
 - Ingest directory exists (if using directory ingestion)
 - Token file exists and has correct permissions (if using API ingestion)
@@ -280,6 +283,8 @@ ingest_archive_after = "5m"
 After copying a file to the consume directory, paperflow waits for the configured delay (giving Paperless time to pick it up), then moves the file to the archive directory with a timestamp prefix (e.g. `20260421-164532_invoice.pdf`). If Paperless already consumed and deleted the file, the archiver silently skips it.
 
 This is disabled by default. The archive also serves as an audit trail of what was sent to Paperless — files can be manually re-ingested from the archive if needed.
+
+Use a separate directory for the archive. paperflow refuses to start if it is the same directory as `ingest_dir` or `watch_dir`, because archived files would then be ingested again. Avoid a directory inside `ingest_dir` too if Paperless consumes subdirectories (`PAPERLESS_CONSUMER_RECURSIVE`).
 
 This does not apply to API mode, which uploads directly and has no residual files.
 
