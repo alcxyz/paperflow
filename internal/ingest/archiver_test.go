@@ -1,11 +1,15 @@
 package ingest
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/alcxyz/paperflow/internal/fileops"
 )
 
 func TestNewArchiver_DisabledWhenEmpty(t *testing.T) {
@@ -200,4 +204,85 @@ func TestArchiver_CloseWaitsForRunningArchival(t *testing.T) {
 	}
 	close(finish)
 	<-closed
+}
+
+// A file that another program is using is archived once it is free. Other errors
+// are final.
+func TestArchiver_RetriesFileInUse(t *testing.T) {
+	tests := []struct {
+		name  string
+		err   error
+		moves int32
+	}{
+		{"in use", fileops.ErrInUse, 3},
+		{"changed", fileops.ErrChanged, 3},
+		{"other error", errors.New("synthetic failure"), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			ingestFile := filepath.Join(tmp, "invoice.pdf")
+			if err := os.WriteFile(ingestFile, []byte("data"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			a, err := NewArchiver(filepath.Join(tmp, "archive"), "0s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.retry = 5 * time.Millisecond
+			var moves atomic.Int32
+			a.move = func(_, dst string) (string, error) {
+				if moves.Add(1) < 3 {
+					return "", tt.err
+				}
+				return dst, nil
+			}
+			a.Schedule(ingestFile)
+			for deadline := time.Now().Add(10 * time.Second); moves.Load() < tt.moves && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond) // for a move too many
+			if got := moves.Load(); got != tt.moves {
+				t.Errorf("moves = %d, want %d", got, tt.moves)
+			}
+		})
+	}
+}
+
+// Paperless gets the whole delay to pick up a file that replaced the first one.
+func TestArchiver_RetryKeepsTheDelay(t *testing.T) {
+	for delay, want := range map[string]time.Duration{"5m": 5 * time.Minute, "0s": inUseRetry} {
+		a, err := NewArchiver(t.TempDir(), delay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.retry != want {
+			t.Errorf("retry for the delay %s = %s, want %s", delay, a.retry, want)
+		}
+	}
+}
+
+// Closing tries once more, and starts no timer that would outlive it.
+func TestArchiver_CloseEndsRetries(t *testing.T) {
+	tmp := t.TempDir()
+	ingestFile := filepath.Join(tmp, "invoice.pdf")
+	if err := os.WriteFile(ingestFile, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewArchiver(filepath.Join(tmp, "archive"), "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.retry = time.Millisecond
+	var moves atomic.Int32
+	a.move = func(string, string) (string, error) {
+		moves.Add(1)
+		return "", fileops.ErrInUse
+	}
+	a.Schedule(ingestFile)
+	a.Close()
+	time.Sleep(50 * time.Millisecond)
+	if got := moves.Load(); got != 1 {
+		t.Errorf("moves = %d, want 1", got)
+	}
 }

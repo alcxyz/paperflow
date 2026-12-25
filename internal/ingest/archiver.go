@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,16 +12,23 @@ import (
 	"github.com/alcxyz/paperflow/internal/fileops"
 )
 
+// inUseRetry is the shortest wait before a file is archived again that another
+// program was using. A longer delay applies here too: the file can be a new one
+// by then, which Paperless has yet to pick up.
+const inUseRetry = 10 * time.Second
+
 // Archiver moves files from the ingest directory to an archive directory
 // after a configurable delay. This prevents Paperless-ngx from re-ingesting
 // files if it restarts and re-scans its consume directory.
 type Archiver struct {
 	archiveDir string
 	delay      time.Duration
+	retry      time.Duration
 	move       func(src, dst string) (string, error)
 
 	mu      sync.Mutex
 	pending map[string]*time.Timer
+	closed  bool
 	// active counts running archiveFile calls. Timers add to it with mu held.
 	active sync.WaitGroup
 }
@@ -38,6 +46,7 @@ func NewArchiver(archiveDir string, delayStr string) (*Archiver, error) {
 	return &Archiver{
 		archiveDir: archiveDir,
 		delay:      delay,
+		retry:      max(delay, inUseRetry),
 		move:       fileops.Move,
 		pending:    make(map[string]*time.Timer),
 	}, nil
@@ -55,8 +64,14 @@ func (a *Archiver) Schedule(ingestPath string) {
 	if prev, ok := a.pending[ingestPath]; ok {
 		prev.Stop()
 	}
+	a.startTimer(ingestPath, a.delay)
+	log.Printf("archive scheduled for %s in %s", filepath.Base(ingestPath), a.delay)
+}
+
+// startTimer archives the file after delay. The caller holds mu.
+func (a *Archiver) startTimer(ingestPath string, delay time.Duration) {
 	var timer *time.Timer
-	timer = time.AfterFunc(a.delay, func() {
+	timer = time.AfterFunc(delay, func() {
 		a.mu.Lock()
 		if a.pending[ingestPath] != timer {
 			a.mu.Unlock()
@@ -70,7 +85,18 @@ func (a *Archiver) Schedule(ingestPath string) {
 		a.archiveFile(ingestPath)
 	})
 	a.pending[ingestPath] = timer
-	log.Printf("archive scheduled for %s in %s", filepath.Base(ingestPath), a.delay)
+}
+
+// retryLater schedules the file again, unless it is already scheduled or the
+// Archiver is closed. It reports whether it did.
+func (a *Archiver) retryLater(ingestPath string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.pending[ingestPath]; ok || a.closed {
+		return false
+	}
+	a.startTimer(ingestPath, a.retry)
+	return true
 }
 
 // Close archives all pending files immediately and waits for archiving that is
@@ -83,6 +109,7 @@ func (a *Archiver) Close() {
 	a.mu.Lock()
 	pending := a.pending
 	a.pending = make(map[string]*time.Timer)
+	a.closed = true
 	a.mu.Unlock()
 
 	for path, timer := range pending {
@@ -111,6 +138,10 @@ func (a *Archiver) archiveFile(ingestPath string) {
 	archiveName := fmt.Sprintf("%s_%s", ts, filename)
 	destPath := filepath.Join(a.archiveDir, archiveName)
 	destPath, err := a.move(ingestPath, destPath)
+	if (errors.Is(err, fileops.ErrInUse) || errors.Is(err, fileops.ErrChanged)) && a.retryLater(ingestPath) {
+		log.Printf("archive: %s is in use by another program, trying again in %s", filename, a.retry)
+		return
+	}
 	if err != nil {
 		log.Printf("archive: failed to move %s: %v", filename, err)
 		return

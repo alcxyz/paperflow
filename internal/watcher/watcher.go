@@ -33,7 +33,7 @@ const (
 	// On Windows a rename never does.
 	defaultRootCheckInterval = time.Minute
 	// defaultInUseRetry is the wait before trying again to move a file that
-	// another program has open. Closing it causes no event.
+	// another program has open or was changing. That may cause no event later.
 	defaultInUseRetry = 30 * time.Second
 )
 
@@ -420,6 +420,11 @@ func (w *Watcher) handleEvent(path string) {
 	result, err := w.organizer.ProcessFile(path)
 	if errors.Is(err, fileops.ErrInUse) {
 		log.Printf("%s is in use by another program, trying again in %s", filename, w.inUseRetry)
+		w.retryLater(path)
+		return
+	}
+	if errors.Is(err, fileops.ErrChanged) {
+		log.Printf("%s changed while it was moved, trying again in %s", filename, w.inUseRetry)
 		w.retryLater(path)
 		return
 	}
