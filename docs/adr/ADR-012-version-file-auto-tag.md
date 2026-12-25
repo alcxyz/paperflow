@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-04-21
-**Updated:** 2026-10-04
+**Updated:** 2026-12-25 (resuming, per [#21](https://github.com/alcxyz/paperflow/issues/21))
 **History:** [replaced text](archive/ADR-012-version-file-auto-tag-history.md)
 **Applies to:** `VERSION`, `.github/workflows/ci.yml`, `.goreleaser.yml`, `flake.nix`
 
@@ -19,6 +19,8 @@ Adopt the same release workflow as grove:
 3. GoReleaser handles all distribution: GitHub Releases, Homebrew tap, and AUR (via native `aurs` section).
 4. Releases are only published by the auto-tag step in `ci.yml`; there is no separate tag-triggered release workflow.
 5. Nix flake reads version from `VERSION` instead of `self.shortRev`; branch builds add the source revision ([ADR-015](ADR-015-development-build-identity.md)).
+
+A re-run of the workflow run that created a tag resumes its release if publishing did not finish. It never moves or deletes the tag: `.github/scripts/prepare-release.sh` resumes only when the tag still names the commit being built, no newer version is tagged and no earlier attempt of the run finished the release. Archives are reproducible with the same Go version, and a resumed release raises the AUR `pkgrel`.
 
 The release process becomes: bump `VERSION` on `dev`, merge `dev` into `main`, done.
 

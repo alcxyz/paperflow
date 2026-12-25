@@ -51,6 +51,9 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+      - name: Test release script
+        run: .github/scripts/prepare-release-test.sh
+
       - name: Vulnerability check
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
@@ -61,6 +64,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Lets a re-run see whether an earlier attempt finished the release.
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -132,24 +137,15 @@ jobs:
         env:
           AUR_KEY_CONTENT: ${{ secrets.AUR_KEY }}
 
-      - name: Auto-tag release
-        id: tag
+      - name: Prepare release
+        id: prepare
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          VERSION="v$(cat VERSION)"
-          if git tag -l "$VERSION" | grep -q . || git ls-remote --tags origin "$VERSION" | grep -q .; then
-            echo "Tag $VERSION already exists, skipping."
-            echo "created=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Creating tag $VERSION"
-            git tag "$VERSION"
-            git push origin "$VERSION"
-            echo "created=true" >> "$GITHUB_OUTPUT"
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          fi
+        run: .github/scripts/prepare-release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Run GoReleaser
-        if: steps.tag.outputs.created == 'true'
+        if: steps.prepare.outputs.publish == 'true'
         uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2"

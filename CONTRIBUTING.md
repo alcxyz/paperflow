@@ -83,6 +83,13 @@ To cut a release:
 
 This builds binaries for linux/darwin x amd64/arm64, creates a GitHub release with changelog, updates the cask in the [Homebrew tap](https://github.com/alcxyz/homebrew-tap), and publishes to the [AUR](https://aur.archlinux.org/packages/paperflow-bin) (`paperflow-bin`).
 
+If publishing fails after the tag was created, use "Re-run failed jobs" on that
+workflow run. It continues with the same tag and replaces files that were
+already uploaded. If the failure happened before the GitHub release was public,
+delete the leftover draft release afterwards. A version with a newer tag is not
+resumed, because that would downgrade the packages. A re-run uses the workflow and configuration of the tagged
+commit; if those need a fix, release a new patch version instead.
+
 CI builds releases with the latest stable Go release; `go.mod` only states the
 minimum supported version.
 
