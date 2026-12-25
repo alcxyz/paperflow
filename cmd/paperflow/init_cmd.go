@@ -139,30 +139,45 @@ func runInit(opts *options) error {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
 
-	// Prepare the token before the config names a new server, so that a failure
-	// does not leave an earlier token to be sent there.
+	// Check everything that can fail before changing anything.
+	configFile, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE, 0644)
+	if err != nil {
+		return fmt.Errorf("writing config: %w", err)
+	}
+	defer func() { _ = configFile.Close() }()
+
 	tokenPath, tokenTemp := config.DefaultTokenPath(), ""
 	if token != "" {
 		if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
 			return fmt.Errorf("creating token directory: %w", err)
 		}
-		var err error
 		if tokenTemp, err = prepareToken(tokenPath, token); err != nil {
 			return fmt.Errorf("writing token: %w", err)
 		}
 		defer func() { _ = os.Remove(tokenTemp) }()
+
+		// Remove the earlier token before the config names another server, so
+		// that no failure or restarted service can send it there.
+		if err := os.Remove(tokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("replacing the earlier token: %w", err)
+		}
 	}
 
 	// Write config file.
-	if err := os.WriteFile(configPath, []byte(b.String()), 0644); err != nil {
+	err = configFile.Truncate(0)
+	if err == nil {
+		_, err = configFile.WriteString(b.String())
+	}
+	if closeErr := configFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
 	fmt.Printf("Config written to %s\n", configPath)
 
 	if tokenTemp != "" {
 		if err := os.Rename(tokenTemp, tokenPath); err != nil {
-			// The earlier token is for the earlier server.
-			_ = os.Remove(tokenPath)
 			return fmt.Errorf("writing token: %w", err)
 		}
 		fmt.Printf("Token written to %s\n", tokenPath)

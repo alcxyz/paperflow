@@ -166,6 +166,42 @@ func TestRunInitTokenFailureKeepsConfig(t *testing.T) {
 	}
 }
 
+func TestRunInitConfigFailureKeepsToken(t *testing.T) {
+	path := setUpToken(t)
+	// A directory cannot be written as a config file.
+	if err := os.Mkdir(config.DefaultConfigPath(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInitForAPI(t); err == nil {
+		t.Fatal("init should report that it cannot write the config")
+	}
+	if got := readLog(t, path); got != "old synthetic value" {
+		t.Error("the earlier token was changed")
+	}
+}
+
+// If the earlier token cannot be removed, nothing changes.
+func TestRunInitKeepsConfigWhenTheTokenStays(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows keeps an open file from being removed")
+	}
+	path := setUpToken(t)
+	const before = `paperless_url = "https://earlier.example.com"`
+	writeFile(t, config.DefaultConfigPath(), before)
+	inUse, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inUse.Close() }()
+
+	if err := runInitForAPI(t); err == nil {
+		t.Fatal("init should report that it cannot replace the token")
+	}
+	if got := readLog(t, config.DefaultConfigPath()); got != before {
+		t.Errorf("config was changed to:\n%s", got)
+	}
+}
+
 // setUpToken creates an earlier token and returns its path.
 func setUpToken(t *testing.T) string {
 	t.Helper()
