@@ -23,4 +23,4 @@ The operating system drops file events when too many arrive at once, and reports
 ## Consequences
 
 - Files that arrive while the directory is unavailable or paperflow is restarting are not processed until they change or are added again, as for any file that is there at startup.
-- Shutdown can take as long as a running upload. A service manager may end the process earlier when its own stop timeout expires.
+- Shutdown can take as long as the running upload and those queued behind it. A service manager may end the process earlier when its own stop timeout expires.

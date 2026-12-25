@@ -1,6 +1,7 @@
 package organizer
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -22,6 +23,8 @@ type Result struct {
 	Ingested bool
 	// IngestFailed reports that the file was sorted but could not be ingested.
 	IngestFailed bool
+	// TooLarge reports that ingestion failed because of the upload limit.
+	TooLarge bool
 }
 
 // Organizer handles sorting files into bucket/year/month directories.
@@ -92,6 +95,7 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	if o.shouldIngest(b, ext) {
 		if err := o.ingester.Ingest(destPath); err != nil {
 			result.IngestFailed = true
+			result.TooLarge = errors.Is(err, ingest.ErrTooLarge)
 			log.Printf("warning: ingest failed for %s: %v", filename, err)
 		} else {
 			result.Ingested = true

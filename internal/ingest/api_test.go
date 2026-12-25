@@ -1,12 +1,15 @@
 package ingest
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -251,5 +254,90 @@ func TestCheckAPI_SchemaRedirect(t *testing.T) {
 		if err := CheckAPI(server.URL+prefix, "bad-token"); err == nil {
 			t.Errorf("CheckAPI(%q) accepted a bad token", prefix)
 		}
+	}
+}
+
+func TestIngestAPI_SizeLimit(t *testing.T) {
+	var received atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		file, _, err := r.FormFile("document")
+		if err != nil {
+			t.Errorf("FormFile: %v", err)
+			return
+		}
+		n, _ := io.Copy(io.Discard, file)
+		received.Store(n)
+	}))
+	defer server.Close()
+
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := os.WriteFile(src, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(src, maxUploadSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := IngestAPI(src, server.URL, "test-token"); err != nil {
+		t.Errorf("upload at the limit: %v", err)
+	}
+	if received.Load() != maxUploadSize {
+		t.Errorf("server received %d bytes, want %d", received.Load(), maxUploadSize)
+	}
+
+	received.Store(0)
+	if err := os.Truncate(src, maxUploadSize+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := IngestAPI(src, server.URL, "test-token"); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("upload over the limit: %v, want ErrTooLarge", err)
+	}
+	if received.Load() != 0 {
+		t.Error("a file over the limit was uploaded")
+	}
+
+	// It gets its answer even while another upload runs.
+	uploadMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- IngestAPI(src, server.URL, "test-token") }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrTooLarge) {
+			t.Errorf("upload over the limit: %v, want ErrTooLarge", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a file over the limit waits for other uploads")
+	}
+	uploadMu.Unlock()
+	if _, err := os.Stat(src); err != nil {
+		t.Errorf("the original should be kept: %v", err)
+	}
+}
+
+func TestIngestAPI_OneUploadAtATime(t *testing.T) {
+	var running, most atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		if now := running.Add(1); now > most.Load() {
+			most.Store(now)
+		}
+		time.Sleep(20 * time.Millisecond)
+		running.Add(-1)
+	}))
+	defer server.Close()
+
+	src := filepath.Join(t.TempDir(), "invoice.pdf")
+	if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			if err := IngestAPI(src, server.URL, "test-token"); err != nil {
+				t.Errorf("IngestAPI: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if most.Load() != 1 {
+		t.Errorf("%d uploads ran at the same time, want 1", most.Load())
 	}
 }

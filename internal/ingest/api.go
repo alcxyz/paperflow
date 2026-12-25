@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,9 +25,18 @@ const (
 	// stalled body transfer, while allowing large files over slow links.
 	minUploadTime = 5 * time.Minute
 	minUploadRate = 32 << 10 // bytes per second
+	// maxUploadSize is the largest file that is uploaded. Uploads are built in
+	// memory, so this and uploadMu bound the memory they use.
+	maxUploadSize = 50 << 20
 	// maxErrorBody limits how much of an error response is read and reported.
 	maxErrorBody = 4 << 10
 )
+
+// ErrTooLarge reports a file over the upload limit.
+var ErrTooLarge = fmt.Errorf("larger than the %d MiB upload limit", maxUploadSize>>20)
+
+// uploadMu allows one upload at a time.
+var uploadMu sync.Mutex
 
 // client is shared by all Paperless requests. Unlike http.DefaultClient it
 // cannot hang forever waiting for a response, and it does not follow redirects:
@@ -117,7 +128,9 @@ func redirectError(resp *http.Response) error {
 	return fmt.Errorf("unexpected redirect to %s (HTTP %d): check that paperless_url is the final address and is not behind a login page", target, resp.StatusCode)
 }
 
-// IngestAPI uploads a file to Paperless-ngx via the REST API.
+// IngestAPI uploads a file to Paperless-ngx via the REST API. It waits for an
+// upload that is already running. A file over maxUploadSize is not uploaded and
+// gives ErrTooLarge.
 func IngestAPI(filePath string, paperlessURL string, token string) error {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -125,7 +138,23 @@ func IngestAPI(filePath string, paperlessURL string, token string) error {
 	}
 	defer func() { _ = file.Close() }()
 
+	// Answer for a file that is too large without waiting or reading it.
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("reading file size: %w", err)
+	}
+	if info.Size() > maxUploadSize {
+		return ErrTooLarge
+	}
+
 	filename := filepath.Base(filePath)
+	// The log shows which uploads were still waiting if the process is ended.
+	if !uploadMu.TryLock() {
+		log.Printf("%s waits for other uploads", filename)
+		uploadMu.Lock()
+	}
+	defer uploadMu.Unlock()
+
 	ext := filepath.Ext(filename)
 	title := strings.TrimSuffix(filename, ext)
 
@@ -136,8 +165,13 @@ func IngestAPI(filePath string, paperlessURL string, token string) error {
 	if err != nil {
 		return fmt.Errorf("creating form file: %w", err)
 	}
-	if _, err := io.Copy(part, file); err != nil {
+	// The file can still grow. One byte more than allowed shows that it did.
+	n, err := io.Copy(part, io.LimitReader(file, maxUploadSize+1))
+	if err != nil {
 		return fmt.Errorf("copying file data: %w", err)
+	}
+	if n > maxUploadSize {
+		return ErrTooLarge
 	}
 	if err := writer.WriteField("title", title); err != nil {
 		return fmt.Errorf("writing title field: %w", err)

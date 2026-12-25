@@ -341,3 +341,15 @@ func TestNotifierCloseWaitsForRunningFlush(t *testing.T) {
 	close(finish)
 	<-closed
 }
+
+func TestFormatIngestFailedNotification_TooLarge(t *testing.T) {
+	large := &organizer.Result{Filename: "scan.pdf", IngestFailed: true, TooLarge: true}
+	other := &organizer.Result{Filename: "invoice.pdf", IngestFailed: true}
+
+	if _, body := FormatIngestFailedNotification([]*organizer.Result{large}); body != "The file is larger than the 50 MiB upload limit. It was sorted but not uploaded." {
+		t.Errorf("body for one file = %q", body)
+	}
+	if _, body := FormatIngestFailedNotification([]*organizer.Result{large, other}); body != "scan.pdf (too large), invoice.pdf" {
+		t.Errorf("body for two files = %q", body)
+	}
+}

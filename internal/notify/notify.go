@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/ingest"
 	"github.com/alcxyz/paperflow/internal/organizer"
 )
 
@@ -163,12 +164,20 @@ func FormatIngestNotification(results []*organizer.Result) (string, string) {
 // sorted but could not be ingested.
 func FormatIngestFailedNotification(results []*organizer.Result) (string, string) {
 	if len(results) == 1 {
-		return fmt.Sprintf("Ingest failed: %s", results[0].Filename), "See the paperflow log for details."
+		body := "See the paperflow log for details."
+		if results[0].TooLarge {
+			body = fmt.Sprintf("The file is %v. It was sorted but not uploaded.", ingest.ErrTooLarge)
+		}
+		return fmt.Sprintf("Ingest failed: %s", results[0].Filename), body
 	}
 
 	var names []string
 	for _, r := range results {
-		names = append(names, r.Filename)
+		name := r.Filename
+		if r.TooLarge {
+			name += " (too large)"
+		}
+		names = append(names, name)
 	}
 	return fmt.Sprintf("Ingest failed for %d files", len(results)), strings.Join(names, ", ")
 }
