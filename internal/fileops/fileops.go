@@ -33,12 +33,12 @@ var (
 // filesystems), it is copied and then removed. A file that replaced src, or a
 // change made to src, while it was being copied stays at src.
 func Move(src, dst string) (string, error) {
-	path, err := renameUnique(src, dst, nil)
+	path, err := renameUnique(src, dst)
 	if err == nil || errors.Is(err, errNoFreeName) {
 		return path, err
 	}
 
-	in, err := os.Open(src)
+	in, err := Open(src)
 	if err != nil {
 		return "", err
 	}
@@ -47,18 +47,55 @@ func Move(src, dst string) (string, error) {
 }
 
 // MoveOpen is Move for a file that is already open, as returned by Open. It
-// moves nothing and returns ErrMoved when its path is gone or names another file:
-// an overlapping move, the user or a newer version has taken it.
+// returns ErrMoved when its path is gone or names another file: an overlapping
+// move, the user or a newer version has taken it. That other file stays there.
 func MoveOpen(in *os.File, dst string) (string, error) {
-	info, err := in.Stat()
+	src := in.Name()
+	want, err := in.Stat()
 	if err != nil {
 		return "", err
 	}
-	path, err := renameUnique(in.Name(), dst, info)
-	if err == nil || errors.Is(err, errNoFreeName) || errors.Is(err, ErrMoved) {
-		return path, err
+
+	path, err := renameUnique(src, dst)
+	if errors.Is(err, errNoFreeName) {
+		return "", err
 	}
-	return moveCopy(in, dst)
+	if err != nil {
+		// Copying in could restore a file that was removed on purpose.
+		if err := checkFile(src, want); err != nil {
+			return "", err
+		}
+		return moveCopy(in, dst)
+	}
+
+	// Another file can take the name src until the rename itself, so only the
+	// file that was moved shows which one it was. Putting another one back also
+	// makes a watcher of the directory see it as new. If path is already empty,
+	// something moved the file on, and in still has its content.
+	if err := checkFile(path, want); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if _, restoreErr := renameUnique(path, src); restoreErr != nil {
+			return "", fmt.Errorf("%w, and the other file is kept as %s: %w", err, path, restoreErr)
+		}
+		return "", err
+	}
+	return path, nil
+}
+
+// checkFile returns ErrMoved unless path names the file described by want. A
+// file system that changes a file's identity on a rename still keeps its size
+// and modification time.
+func checkFile(path string, want fs.FileInfo) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrMoved, err)
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, want) && (info.Size() != want.Size() || !info.ModTime().Equal(want.ModTime())) {
+		return fmt.Errorf("%s: %w", want.Name(), ErrMoved)
+	}
+	return nil
 }
 
 // moveCopy moves in by copying it.
@@ -87,7 +124,7 @@ func copyUnique(in *os.File, dst string) (string, fs.FileInfo, error) {
 		return "", nil, err
 	}
 
-	path, err := renameUnique(tmpPath, dst, nil)
+	path, err := renameUnique(tmpPath, dst)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		return "", nil, err
@@ -111,7 +148,7 @@ func removeCopied(src string, copied fs.FileInfo) error {
 	if err == nil && os.SameFile(info, copied) && info.Size() == copied.Size() && info.ModTime().Equal(copied.ModTime()) {
 		return os.Remove(claimed)
 	}
-	if _, restoreErr := renameUnique(claimed, src, nil); restoreErr != nil {
+	if _, restoreErr := renameUnique(claimed, src); restoreErr != nil {
 		return fmt.Errorf("%s changed while it was copied and is kept as %s: %w", src, claimed, restoreErr)
 	}
 	return err
@@ -188,19 +225,11 @@ var errNoFreeName = errors.New("no free destination name")
 var ErrMoved = errors.New("no longer the file that was opened")
 
 // renameUnique renames src to the first name derived from dst that does not
-// exist and returns that name. If want is given, src must still be that file; the
-// check comes after waiting for other placements, which can take a while. A rename keeps Paperless-ngx's inotify
+// exist and returns that name. A rename keeps Paperless-ngx's inotify
 // consumer informed (IN_MOVED_TO), unlike a hard link.
-func renameUnique(src, dst string, want fs.FileInfo) (string, error) {
+func renameUnique(src, dst string) (string, error) {
 	placeMu.Lock()
 	defer placeMu.Unlock()
-
-	if want != nil {
-		info, err := os.Lstat(src)
-		if err != nil || !os.SameFile(info, want) {
-			return "", fmt.Errorf("%s: %w", src, ErrMoved)
-		}
-	}
 
 	ts := time.Now().Unix()
 	for n := range maxAttempts {

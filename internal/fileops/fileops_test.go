@@ -362,19 +362,20 @@ func TestMoveOpen(t *testing.T) {
 		change  func(t *testing.T, src string)
 		wantErr error
 		sorted  string
+		left    string
 	}{
-		{"unchanged", func(*testing.T, string) {}, nil, "document"},
+		{"unchanged", func(*testing.T, string) {}, nil, "document", ""},
 		{"gone", func(t *testing.T, src string) {
 			if err := os.Rename(src, src+".old"); err != nil {
 				t.Fatal(err)
 			}
-		}, ErrMoved, ""},
+		}, ErrMoved, "", ""},
 		{"replaced", func(t *testing.T, src string) {
 			if err := os.Rename(src, src+".old"); err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, src, "newer document")
-		}, ErrMoved, ""},
+		}, ErrMoved, "", "newer document"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -404,6 +405,9 @@ func TestMoveOpen(t *testing.T) {
 				if names := dirNames(t, sorted); len(names) != 0 {
 					t.Errorf("sorted directory = %v, want empty", names)
 				}
+				if left := fileContent(src); left != tt.left {
+					t.Errorf("file at the source = %q, want %q", left, tt.left)
+				}
 				return
 			}
 			data, err := io.ReadAll(in)
@@ -411,5 +415,51 @@ func TestMoveOpen(t *testing.T) {
 				t.Errorf("open file = %q, %v; want the moved file", data, err)
 			}
 		})
+	}
+}
+
+// fileContent returns the content of path, or nothing if it does not exist.
+func fileContent(path string) string {
+	data, _ := os.ReadFile(path)
+	return string(data)
+}
+
+// Moving to another file system copies the file and then removes the source,
+// which must not be blocked by the handle it was copied from.
+func TestMoveCopy(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	path, err := moveCopy(in, filepath.Join(t.TempDir(), "scan.pdf"))
+	if err != nil || readFile(t, path) != "document" {
+		t.Errorf("moveCopy = %q, %v", path, err)
+	}
+	if _, err := os.Lstat(src); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("source still present: %v", err)
+	}
+}
+
+func TestCheckFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeFile(t, path, "document")
+	want, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFile(path, want); err != nil {
+		t.Errorf("the same file: %v", err)
+	}
+	other := filepath.Join(dir, "other.pdf")
+	writeFile(t, other, "another document")
+	if err := checkFile(other, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("another file: %v", err)
+	}
+	if err := checkFile(filepath.Join(dir, "missing.pdf"), want); !errors.Is(err, ErrMoved) || !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("no file: %v", err)
 	}
 }
