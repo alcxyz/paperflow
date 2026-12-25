@@ -155,6 +155,10 @@ func TestRunInitTokenFailureKeepsConfig(t *testing.T) {
 	if err := os.Symlink(target, path); err != nil {
 		t.Skipf("symbolic links are not available: %v", err)
 	}
+	if err := runInitForAPI(t); err == nil || fileExists(config.DefaultConfigPath()) {
+		t.Fatalf("init = %v, want an error and no new config", err)
+	}
+
 	const before = `paperless_url = "https://earlier.example.com"`
 	writeFile(t, config.DefaultConfigPath(), before)
 
