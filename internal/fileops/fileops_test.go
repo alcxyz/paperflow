@@ -403,10 +403,10 @@ func TestMoveOpen(t *testing.T) {
 		{"replaced with the same size and time", func(t *testing.T, src string) {
 			replaceKeepingTime(t, src, "DOCUMENT")
 		}, ErrMoved, "", "DOCUMENT"},
-		// Also what a file system that changes identities on a rename looks like.
+		// The opened file can still be changed under its other name.
 		{"replaced with the same content", func(t *testing.T, src string) {
 			replaceKeepingTime(t, src, "document")
-		}, nil, "document", ""},
+		}, ErrMoved, "", "document"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -632,6 +632,12 @@ func TestCheckFile(t *testing.T) {
 	writeFile(t, other, "another document")
 	if err := checkFile(other, in, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("another file: %v", err)
+	}
+	// What a file system that changes identities on a rename looks like.
+	same := filepath.Join(dir, "same.pdf")
+	writeFile(t, same, "document")
+	if err := checkFile(same, in, want); err != nil {
+		t.Errorf("a file with the same content: %v", err)
 	}
 	if err := checkFile(filepath.Join(dir, "missing.pdf"), in, want); !errors.Is(err, ErrMoved) || !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("no file: %v", err)

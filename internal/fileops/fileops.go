@@ -70,7 +70,7 @@ func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 		return "", nil, err
 	}
 
-	path, err := placeFile(src, dst, func() error { return checkFile(src, in, want) })
+	path, err := placeFile(src, dst, func() error { return checkIdentity(src, want) })
 	if err != nil && !copyCanHelp(err) {
 		return "", nil, err
 	}
@@ -86,6 +86,21 @@ func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 		return "", nil, fmt.Errorf("another file was sorted to %s: %w", path, err)
 	}
 	return path, in, nil
+}
+
+// checkIdentity returns ErrMoved unless path names the file described by want.
+func checkIdentity(path string, want fs.FileInfo) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrMoved, err)
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, want) {
+		return fmt.Errorf("%s: %w", path, ErrMoved)
+	}
+	return nil
 }
 
 // checkFile returns ErrMoved unless path names in, described by want, or a file
