@@ -9,6 +9,7 @@ archived number.
 |---|---|---|
 | [ADR-001 history](ADR-001-single-binary-minimal-deps-history.md) | Single binary with minimal dependencies | History of [ADR-001](../ADR-001-single-binary-minimal-deps.md) |
 | [ADR-002 history](ADR-002-token-file-separation-history.md) | Separate token file with strict permissions | History of [ADR-002](../ADR-002-token-file-separation.md) |
+| [ADR-005 history](ADR-005-cross-device-move-fallback-history.md) | Cross-device move fallback to copy+remove | History of [ADR-005](../ADR-005-cross-device-move-fallback.md) |
 | [ADR-006 history](ADR-006-pluggable-ingestion-history.md) | Pluggable ingestion via interface pattern | History of [ADR-006](../ADR-006-pluggable-ingestion.md) |
 | [ADR-007 history](ADR-007-systemd-launchd-service-generation-history.md) | Generated systemd/launchd service definitions | History of [ADR-007](../ADR-007-systemd-launchd-service-generation.md) |
 | [ADR-009 history](ADR-009-buffered-multipart-upload-history.md) | Buffer multipart form in memory instead of streaming | History of [ADR-009](../ADR-009-buffered-multipart-upload.md) |

@@ -98,12 +98,22 @@ func TestMoveOpenAcrossFilesystems(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = in.Close() }()
-
-	got, err := MoveOpen(in, filepath.Join(dir, "copy.pdf"))
+	writer, err := os.OpenFile(src, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := io.ReadAll(in)
+	defer func() { _ = writer.Close() }()
+
+	got, moved, err := MoveOpen(in, filepath.Join(dir, "copy.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = moved.Close() }()
+	// A program that still has the source open does not change what was moved.
+	if _, err := writer.WriteString("something else"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(moved)
 	if err != nil || string(data) != "synthetic document" || readFile(t, got) != "synthetic document" {
 		t.Errorf("open file = %q, %v; want the moved file from its start", data, err)
 	}

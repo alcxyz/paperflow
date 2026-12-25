@@ -83,9 +83,9 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 		return nil, fmt.Errorf("creating directory %s: %w", destDir, err)
 	}
 
-	// Open the file before moving it, so that the file that is moved is also the
-	// one that gets ingested, whatever happens to its path meanwhile. A file
-	// that cannot be read is still sorted.
+	// Keep the file open from before the move until it is ingested, so that the
+	// document that is sorted is also the one that gets ingested, whatever
+	// happens to its path meanwhile. A file that cannot be read is still sorted.
 	var file *os.File
 	var openErr error
 	if o.shouldIngest(b, ext) {
@@ -96,7 +96,12 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 
 	// On a name collision, Move appends a timestamp suffix.
 	if file != nil {
-		destPath, err = fileops.MoveOpen(file, destPath)
+		var sorted *os.File
+		destPath, sorted, err = fileops.MoveOpen(file, destPath)
+		if err == nil {
+			defer func() { _ = sorted.Close() }()
+			file = sorted
+		}
 	} else {
 		destPath, err = fileops.Move(path, destPath)
 	}

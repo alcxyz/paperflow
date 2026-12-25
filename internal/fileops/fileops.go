@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -27,12 +28,14 @@ var (
 	// placeMu serializes choosing a free name and renaming into it.
 	placeMu sync.Mutex
 	tempSeq atomic.Uint64
+
+	removeFile = os.Remove // replaced in tests
 )
 
 // Move moves src to dst, or to a free variant of dst if that name is taken,
 // and returns the final path. If src cannot be renamed (for example across
-// filesystems), it is copied and then removed. A file that replaced src, or a
-// change made to src, while it was being copied stays at src.
+// filesystems), it is copied and then removed. If src is replaced or changes
+// while it is copied, nothing is moved and the error is errChanged.
 func Move(src, dst string) (string, error) {
 	path, err := renameUnique(src, dst)
 	if err == nil || !copyCanHelp(err) {
@@ -44,27 +47,36 @@ func Move(src, dst string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = in.Close() }()
-	return moveCopy(in, dst)
+	path, moved, err := moveCopy(in, dst)
+	if err != nil {
+		return "", err
+	}
+	_ = moved.Close()
+	return path, nil
 }
 
-// MoveOpen is Move for a file that is already open, as returned by Open. It
-// returns ErrMoved when its path is gone or names another file: an overlapping
-// move, the user or a newer version has taken it. That other file stays there.
-func MoveOpen(in *os.File, dst string) (string, error) {
+// MoveOpen is Move for a file that is already open, as returned by Open. It also
+// returns the moved file, open for reading from its start: in itself, or the
+// copy that was made of it. The caller closes both.
+//
+// The error is ErrMoved when the path of in is gone or names another file: an
+// overlapping move, the user or a newer version has taken it. That other file
+// stays there.
+func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 	src := in.Name()
 	want, err := in.Stat()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	path, err := renameUnique(src, dst)
 	if err != nil && !copyCanHelp(err) {
-		return "", err
+		return "", nil, err
 	}
 	if err != nil {
 		// Copying in could restore a file that was removed on purpose.
 		if err := checkFile(src, in, want); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		return moveCopy(in, dst)
 	}
@@ -76,11 +88,11 @@ func MoveOpen(in *os.File, dst string) (string, error) {
 	if err := checkFile(path, in, want); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if _, restoreErr := renameUnique(path, src); restoreErr != nil {
 			// Not wrapped: ErrInUse would say that nothing was moved.
-			return "", fmt.Errorf("%w, and the other file is kept as %s: %v", err, path, restoreErr)
+			return "", nil, fmt.Errorf("%w, and the other file is kept as %s: %v", err, path, restoreErr)
 		}
-		return "", err
+		return "", nil, err
 	}
-	return path, nil
+	return path, in, nil
 }
 
 // checkFile returns ErrMoved unless path names in, described by want, or a file
@@ -146,13 +158,30 @@ func copyCanHelp(err error) bool {
 	return !errors.Is(err, errNoFreeName) && !errors.Is(err, ErrInUse)
 }
 
-// moveCopy moves in by copying it.
-func moveCopy(in *os.File, dst string) (string, error) {
+// moveCopy implements MoveOpen by copying in. It takes the copy back only while
+// the original is in its place. The original is only touched once the copy has
+// its final name, so a destination that does not accept the file causes no event
+// for a watcher of the source.
+func moveCopy(in *os.File, dst string) (string, *os.File, error) {
 	path, copied, err := copyUnique(in, dst)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return path, removeCopied(in.Name(), copied)
+	err = removeSame(in.Name(), copied)
+	if errors.Is(err, errKept) {
+		// The original is not back in its place, so the copy has to stay.
+		log.Printf("warning: %s was moved to %s, but %v", in.Name(), path, err)
+		return path, copied, nil
+	}
+	if err != nil {
+		if undoErr := removeSame(path, copied); undoErr != nil {
+			// Not wrapped: ErrInUse would say that nothing was changed.
+			err = fmt.Errorf("%v, and the copy was not removed: %v", err, undoErr)
+		}
+		_ = copied.Close()
+		return "", nil, err
+	}
+	return path, copied, nil
 }
 
 // Copy copies in to dst, or to a free variant of dst if that name is taken,
@@ -161,46 +190,65 @@ func moveCopy(in *os.File, dst string) (string, error) {
 // temporary file in dst's directory and renamed into
 // place, so anything watching that directory never sees a partial file.
 func Copy(in *os.File, dst string) (string, error) {
-	path, _, err := copyUnique(in, dst)
-	return path, err
+	path, copied, err := copyUnique(in, dst)
+	if err != nil {
+		return "", err
+	}
+	_ = copied.Close()
+	return path, nil
 }
 
-// copyUnique implements Copy and also describes in as it was before the copy.
-func copyUnique(in *os.File, dst string) (string, fs.FileInfo, error) {
-	tmpPath, info, err := copyToTemp(in, filepath.Dir(dst))
+// copyUnique implements Copy and also returns the copy, open for reading.
+func copyUnique(in *os.File, dst string) (string, *os.File, error) {
+	copied, err := copyToTemp(in, filepath.Dir(dst))
 	if err != nil {
 		return "", nil, err
 	}
-
-	path, err := renameUnique(tmpPath, dst)
+	path, err := renameUnique(copied.Name(), dst)
 	if err != nil {
-		_ = os.Remove(tmpPath)
+		_ = copied.Close()
+		_ = os.Remove(copied.Name())
 		return "", nil, err
 	}
-	return path, info, nil
+	return path, copied, nil
 }
 
-// removeCopied removes src if it is still the unchanged file described by
-// copied. Checking src and then removing it by name could delete a file that
-// replaced it in between, so src is first renamed to a private hidden name.
-// Anything other than the copied file is put back, which also makes a watcher
-// of the directory see it as new. A missing src is an error: an overlapping
-// move of the same file has already taken it.
-func removeCopied(src string, copied fs.FileInfo) error {
-	claimed, err := claim(src)
+// removeSame removes the file at path if it has the same content as want. A
+// file that replaced it between checking and removing it by name would be lost,
+// so it is first renamed to a private hidden name. Any other file is put back,
+// which also makes a watcher of the directory see it as new, and gives
+// errChanged. A missing file is an error too: something else has taken it.
+//
+// After errKept the file is still under its hidden name: it was the same but
+// could not be removed, or it could not be put back. After any other error,
+// path was left as it was.
+func removeSame(path string, want *os.File) error {
+	claimed, err := claim(path)
 	if err != nil {
 		return err
 	}
 
 	info, err := os.Lstat(claimed)
-	if err == nil && os.SameFile(info, copied) && info.Size() == copied.Size() && info.ModTime().Equal(copied.ModTime()) {
-		return os.Remove(claimed)
+	if err == nil {
+		same := false
+		if info.Mode().IsRegular() {
+			same, err = sameContent(claimed, want)
+		}
+		if err == nil && !same {
+			err = errChanged
+		}
 	}
-	if _, restoreErr := renameUnique(claimed, src); restoreErr != nil {
-		// Not wrapped: ErrInUse would say that nothing was moved.
-		return fmt.Errorf("%s changed while it was copied and is kept as %s: %v", src, claimed, restoreErr)
+	if err == nil {
+		if err := removeFile(claimed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w as %s: %v", errKept, claimed, err)
+		}
+		return nil
 	}
-	return err
+	if _, restoreErr := renameUnique(claimed, path); restoreErr != nil {
+		// Not wrapped: ErrInUse would say that nothing was changed.
+		return fmt.Errorf("%w as %s: %v, %v", errKept, claimed, err, restoreErr)
+	}
+	return fmt.Errorf("%s: %w", path, err)
 }
 
 // claim renames path to an unused hidden name in the same directory and
@@ -213,27 +261,37 @@ func claim(path string) (string, error) {
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
-		return claimed, os.Rename(path, claimed)
+		if err := os.Rename(path, claimed); inUse(err) {
+			return "", fmt.Errorf("%w: %w", ErrInUse, err)
+		} else if err != nil {
+			return "", err
+		}
+		return claimed, nil
 	}
 	return "", fmt.Errorf("claiming %s: too many collisions", path)
 }
 
-// copyToTemp copies in into a new hidden temporary file in dir and returns its
-// path and a description of in as it was before the copy. It reads all of in
-// without moving its read position.
-func copyToTemp(in *os.File, dir string) (string, fs.FileInfo, error) {
+// copyToTemp copies in into a new hidden temporary file in dir and returns that
+// file, open for reading from its start. It reads all of in without moving its
+// read position.
+func copyToTemp(in *os.File, dir string) (*os.File, error) {
 	info, err := in.Stat()
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	tmp, err := createTemp(dir)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	tmpPath := tmp.Name()
 
-	_, err = io.Copy(tmp, io.NewSectionReader(in, 0, math.MaxInt64))
+	// Opened before the mode is set, which may not allow reading, and with Open,
+	// so that the file can be renamed meanwhile.
+	copied, err := Open(tmpPath)
+	if err == nil {
+		_, err = io.Copy(tmp, io.NewSectionReader(in, 0, math.MaxInt64))
+	}
 	// Permission preservation is required; a mode error fails the copy.
 	if err == nil {
 		err = tmp.Chmod(info.Mode().Perm())
@@ -242,12 +300,15 @@ func copyToTemp(in *os.File, dir string) (string, fs.FileInfo, error) {
 		err = closeErr
 	}
 	if err != nil {
+		if copied != nil {
+			_ = copied.Close()
+		}
 		_ = os.Remove(tmpPath)
-		return "", nil, err
+		return nil, err
 	}
 	// Timestamp preservation is best effort after the required mode update.
 	_ = os.Chtimes(tmpPath, time.Now(), info.ModTime())
-	return tmpPath, info, nil
+	return copied, nil
 }
 
 // createTemp creates a new owner-only hidden file in dir.
@@ -276,6 +337,12 @@ var ErrInUse = errors.New("in use by another program")
 
 // ErrMoved reports that a path no longer names the file that was opened there.
 var ErrMoved = errors.New("no longer the file that was opened")
+
+// errChanged reports that a file changed or was replaced while it was copied.
+var errChanged = errors.New("changed while it was copied")
+
+// errKept reports that a file could be neither removed nor put back.
+var errKept = errors.New("a hidden file is kept")
 
 // renameUnique renames src to the first name derived from dst that does not
 // exist and returns that name. A rename keeps Paperless-ngx's inotify

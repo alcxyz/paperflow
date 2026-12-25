@@ -291,67 +291,80 @@ func TestCopyPreservesPermissions(t *testing.T) {
 	}
 }
 
-func TestRemoveCopied(t *testing.T) {
+// The source can change between copying it and removing it.
+func TestRemoveSame(t *testing.T) {
 	tests := []struct {
-		name   string
-		change func(t *testing.T, src string)
-		want   string // content left at src; empty if src should be gone
-		gone   bool   // removeCopied should report that src is missing
+		name    string
+		change  func(t *testing.T, src string)
+		wantErr error
+		left    string // content left at src; empty if src should be gone
 	}{
-		{"unchanged", func(*testing.T, string) {}, "", false},
+		{"unchanged", func(*testing.T, string) {}, nil, ""},
 		{"already removed", func(t *testing.T, src string) {
 			if err := os.Remove(src); err != nil {
 				t.Fatal(err)
 			}
-		}, "", true},
+		}, fs.ErrNotExist, ""},
 		{"replaced", func(t *testing.T, src string) {
-			other := src + ".new"
-			writeFile(t, other, "another document")
-			if err := os.Rename(other, src); err != nil {
-				t.Fatal(err)
-			}
-		}, "another document", false},
+			replaceKeepingTime(t, src, "DOCUMENT")
+		}, errChanged, "DOCUMENT"},
 		{"rewritten", func(t *testing.T, src string) {
 			writeFile(t, src, "longer document")
-		}, "longer document", false},
+		}, errChanged, "longer document"},
+		{"rewritten with the same size and time", func(t *testing.T, src string) {
+			info, err := os.Stat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, src, "DOCUMENT")
+			if err := os.Chtimes(src, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}, errChanged, "DOCUMENT"},
+		{"replaced by a directory", func(t *testing.T, src string) {
+			if err := os.Rename(src, src+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(src, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}, errChanged, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir, sorted := t.TempDir(), t.TempDir()
 			src := filepath.Join(dir, "invoice.pdf")
 			writeFile(t, src, "document")
-			in, err := os.Open(src)
+			in, err := Open(src)
 			if err != nil {
 				t.Fatal(err)
 			}
-			placed, copied, err := copyUnique(in, filepath.Join(t.TempDir(), "invoice.pdf"))
-			if err != nil {
-				t.Fatal(err)
-			}
-
+			copied, err := copyToTemp(in, sorted)
 			_ = in.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = copied.Close() }()
 
 			tt.change(t, src)
-			err = removeCopied(src, copied)
-			if (tt.gone && !errors.Is(err, fs.ErrNotExist)) || (!tt.gone && err != nil) {
-				t.Fatalf("removeCopied: %v", err)
+			if err := removeSame(src, copied); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("removeSame = %v, want %v", err, tt.wantErr)
 			}
-
-			if content := readFile(t, placed); content != "document" {
-				t.Errorf("copy = %q, want document", content)
+			if left := fileContent(src); left != tt.left {
+				t.Errorf("file at the source = %q, want %q", left, tt.left)
 			}
-			names := dirNames(t, dir)
-			if tt.want == "" {
-				if len(names) != 0 {
-					t.Errorf("source directory = %v, want empty", names)
+			for _, name := range dirNames(t, dir) {
+				if strings.HasPrefix(name, ".") {
+					t.Errorf("%s was left in the source directory", name)
 				}
-				return
-			}
-			if len(names) != 1 || readFile(t, src) != tt.want {
-				t.Errorf("source directory = %v, want only invoice.pdf with %q", names, tt.want)
 			}
 		})
 	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 func copyPath(src, dst string) (string, error) {
@@ -406,7 +419,7 @@ func TestMoveOpen(t *testing.T) {
 			placeMu.Lock()
 			done := make(chan error, 1)
 			go func() {
-				_, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"))
+				_, _, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"))
 				done <- err
 			}()
 			tt.change(t, src)
@@ -458,19 +471,148 @@ func fileContent(path string) string {
 // Moving to another file system copies the file and then removes the source,
 // which must not be blocked by the handle it was copied from.
 func TestMoveCopy(t *testing.T) {
-	src := filepath.Join(t.TempDir(), "scan.pdf")
+	src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
 	writeFile(t, src, "document")
 	in, err := Open(src)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = in.Close() }()
-	path, err := moveCopy(in, filepath.Join(t.TempDir(), "scan.pdf"))
-	if err != nil || readFile(t, path) != "document" {
-		t.Errorf("moveCopy = %q, %v", path, err)
+	path, moved, err := moveCopy(in, filepath.Join(sorted, "scan.pdf"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer func() { _ = moved.Close() }()
 	if _, err := os.Lstat(src); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("source still present: %v", err)
+	}
+	data, err := io.ReadAll(moved)
+	if err != nil || string(data) != "document" || readFile(t, path) != "document" {
+		t.Errorf("returned file = %q, %v, and %s = %q; want the sorted document", data, err, path, readFile(t, path))
+	}
+	if names := dirNames(t, sorted); len(names) != 1 {
+		t.Errorf("destination directory = %v, want only the document", names)
+	}
+}
+
+// A file that is no longer the one that was copied is not moved at all: the
+// copy is taken back, and the newer file is left to be moved instead.
+func TestMoveCopyTakesBackAStaleCopy(t *testing.T) {
+	dir, sorted := t.TempDir(), t.TempDir()
+	src := filepath.Join(dir, "scan.pdf")
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	replaceKeepingTime(t, src, "DOCUMENT")
+
+	if _, _, err := moveCopy(in, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, errChanged) {
+		t.Errorf("moveCopy = %v, want %v", err, errChanged)
+	}
+	if got := fileContent(src); got != "DOCUMENT" {
+		t.Errorf("file at the source = %q, want the newer one", got)
+	}
+	if names := dirNames(t, sorted); len(names) != 0 {
+		t.Errorf("destination directory = %v, want empty", names)
+	}
+}
+
+// When the original cannot be removed, the copy is the only file with a visible
+// name. It has to stay.
+func TestMoveCopyKeepsTheCopyWhenTheSourceStays(t *testing.T) {
+	removeFile = func(string) error { return errors.New("synthetic failure") }
+	t.Cleanup(func() { removeFile = os.Remove })
+	dir, sorted := t.TempDir(), t.TempDir()
+	src := filepath.Join(dir, "scan.pdf")
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+
+	path, moved, err := moveCopy(in, filepath.Join(sorted, "scan.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = moved.Close() }()
+	if readFile(t, path) != "document" {
+		t.Error("the copy is not the document")
+	}
+	if names := dirNames(t, dir); len(names) != 1 || readFile(t, filepath.Join(dir, names[0])) != "document" {
+		t.Errorf("source directory = %v, want the document under a hidden name", names)
+	}
+}
+
+func TestRemoveSameReportsAFileItCannotPutBack(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("directory permissions are not enforced")
+	}
+	dir := t.TempDir()
+	path, other := filepath.Join(dir, "scan.pdf"), filepath.Join(t.TempDir(), "copy.pdf")
+	writeFile(t, path, "newer document")
+	writeFile(t, other, "document")
+	want, err := Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = want.Close() }()
+
+	// Holding the lock stops removeSame before it puts the file back.
+	placeMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- removeSame(path, want) }()
+	for deadline := time.Now().Add(5 * time.Second); fileExists(path); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("the file was not claimed")
+			break
+		}
+	}
+	err = os.Chmod(dir, 0500)
+	placeMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = <-done
+	if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if !errors.Is(err, errKept) {
+		t.Errorf("removeSame = %v, want %v", err, errKept)
+	}
+	if names := dirNames(t, dir); len(names) != 1 || readFile(t, filepath.Join(dir, names[0])) != "newer document" {
+		t.Errorf("directory = %v, want the file under a hidden name", names)
+	}
+}
+
+// Touching the source would make a watcher try again, without end.
+func TestMoveCopyFailureLeavesTheSource(t *testing.T) {
+	src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+
+	before, err := os.Stat(filepath.Dir(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := moveCopy(in, filepath.Join(sorted, strings.Repeat("x", 300)+".pdf")); err == nil {
+		t.Fatal("moveCopy should fail for a name that is too long")
+	}
+	after, err := os.Stat(filepath.Dir(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileContent(src) != "document" || !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the source directory was changed")
+	}
+	if names := dirNames(t, sorted); len(names) != 0 {
+		t.Errorf("destination directory = %v, want empty", names)
 	}
 }
 
