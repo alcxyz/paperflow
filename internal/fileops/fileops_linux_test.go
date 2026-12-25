@@ -93,6 +93,11 @@ func TestMoveOpenAcrossFilesystems(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	src := filepath.Join(t.TempDir(), "source.pdf")
 	writeFile(t, src, "synthetic document")
+	dst := filepath.Join(dir, "copy.pdf")
+	// Prove the move must take the copy fallback on this host.
+	if err := os.Rename(src, dst); !errors.Is(err, syscall.EXDEV) {
+		t.Skipf("cross-device rename unavailable: %v", err)
+	}
 	in, err := Open(src)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +109,7 @@ func TestMoveOpenAcrossFilesystems(t *testing.T) {
 	}
 	defer func() { _ = writer.Close() }()
 
-	got, moved, err := MoveOpen(in, filepath.Join(dir, "copy.pdf"))
+	got, moved, err := MoveOpen(in, dst)
 	if err != nil {
 		t.Fatal(err)
 	}

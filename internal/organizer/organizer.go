@@ -95,12 +95,11 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	}
 
 	// On a name collision, Move appends a timestamp suffix.
+	var sorted *os.File
 	if file != nil {
-		var sorted *os.File
 		destPath, sorted, err = fileops.MoveOpen(file, destPath)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
-			file = sorted
 		}
 	} else {
 		destPath, err = fileops.Move(path, destPath)
@@ -115,7 +114,7 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	if o.shouldIngest(b, ext) {
 		err := openErr
 		if err == nil {
-			err = o.ingester.Ingest(file, filepath.Base(destPath))
+			err = o.ingester.Ingest(sorted, filepath.Base(destPath))
 		}
 		if err != nil {
 			result.IngestFailed = true

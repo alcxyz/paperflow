@@ -34,8 +34,8 @@ var (
 
 // Move moves src to dst, or to a free variant of dst if that name is taken,
 // and returns the final path. If src cannot be renamed (for example across
-// filesystems), it is copied and then removed. If src is replaced or changes
-// while it is copied, nothing is moved and the error is errChanged.
+// filesystems), it is copied and then removed. If src changes while it is
+// copied, nothing is moved and the error is errChanged.
 func Move(src, dst string) (string, error) {
 	path, err := renameUnique(src, dst)
 	if err == nil || !copyCanHelp(err) {
@@ -69,7 +69,7 @@ func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 		return "", nil, err
 	}
 
-	path, err := renameUnique(src, dst)
+	path, renamed, err := placeFile(src, dst)
 	if err != nil && !copyCanHelp(err) {
 		return "", nil, err
 	}
@@ -82,17 +82,28 @@ func MoveOpen(in *os.File, dst string) (string, *os.File, error) {
 	}
 
 	// Another file can take the name src until the rename itself, so only the
-	// file that was moved shows which one it was. Putting another one back also
-	// makes a watcher of the directory see it as new. If path is already empty,
+	// file that was moved shows which one it was. If path is already empty,
 	// something moved the file on, and in still has its content.
 	if err := checkFile(path, in, want); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		if _, restoreErr := renameUnique(path, src); restoreErr != nil {
-			// Not wrapped: ErrInUse would say that nothing was moved.
-			return "", nil, fmt.Errorf("%w, and the other file is kept as %s: %v", err, path, restoreErr)
-		}
-		return "", nil, err
+		return "", nil, putBack(path, src, renamed, err)
 	}
 	return path, in, nil
+}
+
+// putBack returns the file at path to src after it was moved by mistake, which
+// also makes a watcher of the directory see it as new. A file that did not come
+// from src, as described by renamed, was put at path by something else and
+// stays there. It returns err with what happened to the file.
+func putBack(path, src string, renamed fs.FileInfo, err error) error {
+	info, statErr := os.Lstat(path)
+	if statErr != nil || !os.SameFile(info, renamed) {
+		return fmt.Errorf("%w, and %s is another file", err, path)
+	}
+	if _, restoreErr := renameUnique(path, src); restoreErr != nil {
+		// Not wrapped: ErrInUse would say that nothing was moved.
+		return fmt.Errorf("%w, and the other file is kept as %s: %v", err, path, restoreErr)
+	}
+	return err
 }
 
 // checkFile returns ErrMoved unless path names in, described by want, or a file
@@ -158,30 +169,57 @@ func copyCanHelp(err error) bool {
 	return !errors.Is(err, errNoFreeName) && !errors.Is(err, ErrInUse)
 }
 
-// moveCopy implements MoveOpen by copying in. It takes the copy back only while
-// the original is in its place. The original is only touched once the copy has
-// its final name, so a destination that does not accept the file causes no event
-// for a watcher of the source.
+// moveCopy implements MoveOpen by copying in. Once the copy has its final name,
+// the move is done: the copy is never taken back, since something else may have
+// changed it by then. The original is only touched after that, so a destination
+// that does not accept the file causes no event for a watcher of the source.
 func moveCopy(in *os.File, dst string) (string, *os.File, error) {
-	path, copied, err := copyUnique(in, dst)
+	src := in.Name()
+	before, err := in.Stat()
 	if err != nil {
 		return "", nil, err
 	}
-	err = removeSame(in.Name(), copied)
-	if errors.Is(err, errKept) {
-		// The original is not back in its place, so the copy has to stay.
-		log.Printf("warning: %s was moved to %s, but %v", in.Name(), path, err)
-		return path, copied, nil
+	copied, err := copyToTemp(in, filepath.Dir(dst))
+	if err != nil {
+		return "", nil, err
+	}
+	// The copy of a file that is being written can be a mix of versions.
+	path := ""
+	if err = checkUnchanged(src, before); err == nil {
+		path, err = renameUnique(copied.Name(), dst)
 	}
 	if err != nil {
-		if undoErr := removeSame(path, copied); undoErr != nil {
-			// Not wrapped: ErrInUse would say that nothing was changed.
-			err = fmt.Errorf("%v, and the copy was not removed: %v", err, undoErr)
-		}
 		_ = copied.Close()
+		_ = os.Remove(copied.Name())
 		return "", nil, err
+	}
+
+	err = removeOriginal(src, copied)
+	if errors.Is(err, fs.ErrNotExist) {
+		// An overlapping move may have taken it, and hands it on.
+		_ = copied.Close()
+		return "", nil, fmt.Errorf("%w: it was copied to %s, but then gone from %s", ErrMoved, path, src)
+	}
+	if err != nil {
+		log.Printf("warning: %s was copied to %s, but %v", src, path, err)
 	}
 	return path, copied, nil
+}
+
+// checkUnchanged returns errChanged if the file at path no longer has the size
+// and modification time in before.
+func checkUnchanged(path string, before fs.FileInfo) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrMoved, err)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != before.Size() || !info.ModTime().Equal(before.ModTime()) {
+		return fmt.Errorf("%s: %w", path, errChanged)
+	}
+	return nil
 }
 
 // Copy copies in to dst, or to a free variant of dst if that name is taken,
@@ -190,65 +228,61 @@ func moveCopy(in *os.File, dst string) (string, *os.File, error) {
 // temporary file in dst's directory and renamed into
 // place, so anything watching that directory never sees a partial file.
 func Copy(in *os.File, dst string) (string, error) {
-	path, copied, err := copyUnique(in, dst)
+	copied, err := copyToTemp(in, filepath.Dir(dst))
 	if err != nil {
 		return "", err
 	}
 	_ = copied.Close()
+
+	path, err := renameUnique(copied.Name(), dst)
+	if err != nil {
+		_ = os.Remove(copied.Name())
+		return "", err
+	}
 	return path, nil
 }
 
-// copyUnique implements Copy and also returns the copy, open for reading.
-func copyUnique(in *os.File, dst string) (string, *os.File, error) {
-	copied, err := copyToTemp(in, filepath.Dir(dst))
+// removeOriginal removes the file at path if it has the same content as copied.
+// A file that replaced it between checking and removing it by name would be
+// lost, so it is first renamed to a private hidden name. A file with another
+// content is put back, which also makes a watcher of the directory see it as
+// new. The error is fs.ErrNotExist only if there was no file at path.
+func removeOriginal(path string, copied *os.File) error {
+	claimed, err := claim(path)
 	if err != nil {
-		return "", nil, err
+		return fmt.Errorf("the original stays: %w", err)
 	}
-	path, err := renameUnique(copied.Name(), dst)
-	if err != nil {
-		_ = copied.Close()
-		_ = os.Remove(copied.Name())
-		return "", nil, err
+
+	if err := checkSame(claimed, copied); err != nil {
+		if _, restoreErr := renameUnique(claimed, path); restoreErr != nil {
+			return fmt.Errorf("the original is kept as %s: %v, %v", claimed, err, restoreErr)
+		}
+		return fmt.Errorf("the original stays and will be moved too: %v", err)
 	}
-	return path, copied, nil
+	if err := removeFile(claimed); err != nil {
+		return fmt.Errorf("the original is kept as %s: %v", claimed, err)
+	}
+	return nil
 }
 
-// removeSame removes the file at path if it has the same content as want. A
-// file that replaced it between checking and removing it by name would be lost,
-// so it is first renamed to a private hidden name. Any other file is put back,
-// which also makes a watcher of the directory see it as new, and gives
-// errChanged. A missing file is an error too: something else has taken it.
-//
-// After errKept the file is still under its hidden name: it was the same but
-// could not be removed, or it could not be put back. After any other error,
-// path was left as it was.
-func removeSame(path string, want *os.File) error {
-	claimed, err := claim(path)
+// checkSame returns errChanged unless the file at path has the same content as
+// copied and did not change while they were compared.
+func checkSame(path string, copied *os.File) error {
+	before, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-
-	info, err := os.Lstat(claimed)
-	if err == nil {
-		same := false
-		if info.Mode().IsRegular() {
-			same, err = sameContent(claimed, want)
-		}
-		if err == nil && !same {
-			err = errChanged
-		}
+	if !before.Mode().IsRegular() {
+		return errChanged
 	}
-	if err == nil {
-		if err := removeFile(claimed); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w as %s: %v", errKept, claimed, err)
-		}
-		return nil
+	same, err := sameContent(path, copied)
+	if err != nil {
+		return err
 	}
-	if _, restoreErr := renameUnique(claimed, path); restoreErr != nil {
-		// Not wrapped: ErrInUse would say that nothing was changed.
-		return fmt.Errorf("%w as %s: %v, %v", errKept, claimed, err, restoreErr)
+	if !same {
+		return errChanged
 	}
-	return fmt.Errorf("%s: %w", path, err)
+	return checkUnchanged(path, before)
 }
 
 // claim renames path to an unused hidden name in the same directory and
@@ -341,13 +375,17 @@ var ErrMoved = errors.New("no longer the file that was opened")
 // errChanged reports that a file changed or was replaced while it was copied.
 var errChanged = errors.New("changed while it was copied")
 
-// errKept reports that a file could be neither removed nor put back.
-var errKept = errors.New("a hidden file is kept")
-
 // renameUnique renames src to the first name derived from dst that does not
 // exist and returns that name. A rename keeps Paperless-ngx's inotify
 // consumer informed (IN_MOVED_TO), unlike a hard link.
 func renameUnique(src, dst string) (string, error) {
+	path, _, err := placeFile(src, dst)
+	return path, err
+}
+
+// placeFile implements renameUnique and also describes the file at src as it was
+// right before the rename.
+func placeFile(src, dst string) (string, fs.FileInfo, error) {
 	placeMu.Lock()
 	defer placeMu.Unlock()
 
@@ -356,17 +394,24 @@ func renameUnique(src, dst string) (string, error) {
 		path := candidate(dst, ts, n)
 		_, err := os.Lstat(path)
 		if errors.Is(err, fs.ErrNotExist) {
-			err := os.Rename(src, path)
-			if inUse(err) {
-				return "", fmt.Errorf("%w: %w", ErrInUse, err)
+			info, err := os.Lstat(src)
+			if err != nil {
+				return "", nil, err
 			}
-			return path, err
+			// Windows can leave reading the identity to the first comparison, by
+			// which time another file can have the name src.
+			_ = os.SameFile(info, info)
+			err = os.Rename(src, path)
+			if inUse(err) {
+				return "", nil, fmt.Errorf("%w: %w", ErrInUse, err)
+			}
+			return path, info, err
 		}
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
-	return "", fmt.Errorf("%w for %s after %d attempts", errNoFreeName, dst, maxAttempts)
+	return "", nil, fmt.Errorf("%w for %s after %d attempts", errNoFreeName, dst, maxAttempts)
 }
 
 // candidate returns the nth name to try for path: path itself, then
