@@ -376,6 +376,13 @@ func TestMoveOpen(t *testing.T) {
 			}
 			writeFile(t, src, "newer document")
 		}, ErrMoved, "", "newer document"},
+		{"replaced with the same size and time", func(t *testing.T, src string) {
+			replaceKeepingTime(t, src, "DOCUMENT")
+		}, ErrMoved, "", "DOCUMENT"},
+		// Also what a file system that changes identities on a rename looks like.
+		{"replaced with the same content", func(t *testing.T, src string) {
+			replaceKeepingTime(t, src, "document")
+		}, nil, "document", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -418,6 +425,23 @@ func TestMoveOpen(t *testing.T) {
 	}
 }
 
+// replaceKeepingTime puts another file with the given content at path, with the
+// modification time of the file that was there.
+func replaceKeepingTime(t *testing.T, path, content string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, content)
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // fileContent returns the content of path, or nothing if it does not exist.
 func fileContent(path string) string {
 	data, _ := os.ReadFile(path)
@@ -447,19 +471,56 @@ func TestCheckFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "scan.pdf")
 	writeFile(t, path, "document")
-	want, err := os.Stat(path)
+	in, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkFile(path, want); err != nil {
+	defer func() { _ = in.Close() }()
+	want, err := in.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFile(path, in, want); err != nil {
 		t.Errorf("the same file: %v", err)
 	}
 	other := filepath.Join(dir, "other.pdf")
 	writeFile(t, other, "another document")
-	if err := checkFile(other, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
+	if err := checkFile(other, in, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("another file: %v", err)
 	}
-	if err := checkFile(filepath.Join(dir, "missing.pdf"), want); !errors.Is(err, ErrMoved) || !errors.Is(err, fs.ErrNotExist) {
+	if err := checkFile(filepath.Join(dir, "missing.pdf"), in, want); !errors.Is(err, ErrMoved) || !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("no file: %v", err)
+	}
+}
+
+func TestSameContent(t *testing.T) {
+	block := strings.Repeat("x", 64<<10)
+	tests := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{"empty", "", "", true},
+		{"one block", block, block, true},
+		{"several blocks", block + block + "end", block + block + "end", true},
+		{"different last byte", block + "a", block + "b", false},
+		{"shorter at a block end", block, block + "b", false},
+		{"longer at a block end", block + "a", block, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, b := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+			writeFile(t, a, tt.a)
+			writeFile(t, b, tt.b)
+			in, err := Open(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = in.Close() }()
+			got, err := sameContent(b, in)
+			if err != nil || got != tt.want {
+				t.Errorf("sameContent = %v, %v; want %v", got, err, tt.want)
+			}
+		})
 	}
 }

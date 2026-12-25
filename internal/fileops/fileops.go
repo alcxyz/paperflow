@@ -6,6 +6,7 @@
 package fileops
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -62,7 +63,7 @@ func MoveOpen(in *os.File, dst string) (string, error) {
 	}
 	if err != nil {
 		// Copying in could restore a file that was removed on purpose.
-		if err := checkFile(src, want); err != nil {
+		if err := checkFile(src, in, want); err != nil {
 			return "", err
 		}
 		return moveCopy(in, dst)
@@ -72,7 +73,7 @@ func MoveOpen(in *os.File, dst string) (string, error) {
 	// file that was moved shows which one it was. Putting another one back also
 	// makes a watcher of the directory see it as new. If path is already empty,
 	// something moved the file on, and in still has its content.
-	if err := checkFile(path, want); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := checkFile(path, in, want); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if _, restoreErr := renameUnique(path, src); restoreErr != nil {
 			return "", fmt.Errorf("%w, and the other file is kept as %s: %w", err, path, restoreErr)
 		}
@@ -81,10 +82,10 @@ func MoveOpen(in *os.File, dst string) (string, error) {
 	return path, nil
 }
 
-// checkFile returns ErrMoved unless path names the file described by want. A
-// file system that changes a file's identity on a rename still keeps its size
-// and modification time.
-func checkFile(path string, want fs.FileInfo) error {
+// checkFile returns ErrMoved unless path names in, described by want, or a file
+// with the same content. The content decides when the identity differs, because
+// some file systems change a file's identity on a rename.
+func checkFile(path string, in *os.File, want fs.FileInfo) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: %w", ErrMoved, err)
@@ -92,10 +93,50 @@ func checkFile(path string, want fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(info, want) && (info.Size() != want.Size() || !info.ModTime().Equal(want.ModTime())) {
-		return fmt.Errorf("%s: %w", want.Name(), ErrMoved)
+	if os.SameFile(info, want) {
+		return nil
 	}
-	return nil
+	if info.Mode().IsRegular() && info.Size() == want.Size() {
+		same, err := sameContent(path, in)
+		if err != nil {
+			return err
+		}
+		if same {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s: %w", in.Name(), ErrMoved)
+}
+
+// sameContent reports whether the file at path has the same content as in. It
+// does not move the read position of in.
+func sameContent(path string, in *os.File) (bool, error) {
+	other, err := Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = other.Close() }()
+
+	want := io.NewSectionReader(in, 0, math.MaxInt64)
+	wantBuf, gotBuf := make([]byte, 64<<10), make([]byte, 64<<10)
+	for {
+		wantN, wantErr := io.ReadFull(want, wantBuf)
+		gotN, gotErr := io.ReadFull(other, gotBuf)
+		wantEnd := wantErr == io.EOF || wantErr == io.ErrUnexpectedEOF
+		gotEnd := gotErr == io.EOF || gotErr == io.ErrUnexpectedEOF
+		if wantErr != nil && !wantEnd {
+			return false, wantErr
+		}
+		if gotErr != nil && !gotEnd {
+			return false, gotErr
+		}
+		if !bytes.Equal(wantBuf[:wantN], gotBuf[:gotN]) {
+			return false, nil
+		}
+		if wantEnd || gotEnd {
+			return wantEnd && gotEnd, nil
+		}
+	}
 }
 
 // moveCopy moves in by copying it.
