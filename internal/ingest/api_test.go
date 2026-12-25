@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -176,5 +177,79 @@ func TestUploadTimeoutScalesWithSize(t *testing.T) {
 	// 300 MB at 32 KiB/s needs well over two hours.
 	if got := uploadTimeout(300 << 20); got < 2*time.Hour {
 		t.Errorf("uploadTimeout(300 MiB) = %v, want at least 2h", got)
+	}
+}
+
+// loginServer redirects API requests to a login page that answers 200, as an
+// authenticating proxy does.
+func loginServer(t *testing.T, status int) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			t.Error("the login redirect was followed")
+			return
+		}
+		http.Redirect(w, r, "/login?next=synthetic-session", status)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestAPIRejectsLoginRedirects(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "invoice.pdf")
+	if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, status := range []int{http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := loginServer(t, status)
+			for name, err := range map[string]error{
+				"CheckAPI":  CheckAPI(server.URL, "test-token"),
+				"IngestAPI": IngestAPI(src, server.URL, "test-token"),
+			} {
+				if err == nil {
+					t.Errorf("%s accepted a redirect to a login page", name)
+					continue
+				}
+				if !strings.Contains(err.Error(), server.URL+"/login") {
+					t.Errorf("%s error should name the redirect target: %v", name, err)
+				}
+				if strings.Contains(err.Error(), "synthetic-session") {
+					t.Errorf("%s error should leave out the query: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+// Paperless-ngx redirects /api/ to the schema view without checking the token;
+// the view itself rejects a bad one.
+func TestCheckAPI_SchemaRedirect(t *testing.T) {
+	for _, prefix := range []string{"", "/paperless"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case prefix + "/api/":
+				w.Header().Set("Location", "schema/view/")
+				w.WriteHeader(http.StatusFound)
+			case prefix + "/api/schema/view/":
+				if r.Header.Get("Authorization") != "Token test-token" {
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			default:
+				t.Errorf("unexpected path: %s", r.URL.Path)
+			}
+		}))
+		defer server.Close()
+
+		if err := CheckAPI(server.URL+prefix, "test-token"); err != nil {
+			t.Errorf("CheckAPI(%q) with a valid token: %v", prefix, err)
+		}
+		if err := CheckAPI(strings.Replace(server.URL, "http", "HTTP", 1)+prefix, "test-token"); err != nil {
+			t.Errorf("CheckAPI(%q) with an uppercase scheme: %v", prefix, err)
+		}
+		if err := CheckAPI(server.URL+prefix, "bad-token"); err == nil {
+			t.Errorf("CheckAPI(%q) accepted a bad token", prefix)
+		}
 	}
 }

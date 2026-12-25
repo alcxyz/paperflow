@@ -1,7 +1,7 @@
 # ADR-010: Fail-fast API auth check on startup with retry and backoff
 
 **Status:** Accepted
-**Date:** 2026-04-21
+**Date:** 2026-04-21, updated 2026-12-25 (redirects, per [#21](https://github.com/alcxyz/paperflow/issues/21))
 **Applies to:** `cmd/paperflow/main.go`, `internal/ingest/api.go`
 
 ## Context
@@ -11,6 +11,8 @@ When running in API ingest mode, a misconfigured URL or invalid token would only
 ## Decision
 
 Verify the Paperless-ngx API connection and token validity at startup before starting the file watcher. If the check fails, retry up to 3 times with increasing backoff. Send a desktop notification only on the first failure. If all retries fail, exit with a clear error. This gives transient issues (Paperless restarting, network blip) a chance to resolve while still failing fast on genuine misconfiguration.
+
+A redirect fails the check, and fails uploads too, because the login page behind it can answer with a success status. The one exception is the redirect Paperless-ngx itself makes from `/api/` to `/api/schema/view/`, where the token is then checked.
 
 ## Alternatives Considered
 

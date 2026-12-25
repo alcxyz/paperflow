@@ -162,6 +162,8 @@ patterns = [
 ]
 ```
 
+Set `paperless_url` to the final address of Paperless-ngx. API requests do not follow redirects, for example from `http` to `https` or to a login page: paperflow reports them as errors, because the login page behind a redirect can look like a successful check or upload.
+
 ### Secrets
 
 The Paperless API token is stored separately at `~/.config/paperflow/token` with `0600` permissions. `paperflow init` handles this automatically when you choose API ingestion.

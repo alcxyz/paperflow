@@ -28,13 +28,19 @@ const (
 )
 
 // client is shared by all Paperless requests. Unlike http.DefaultClient it
-// cannot hang forever waiting for a response.
+// cannot hang forever waiting for a response, and it does not follow redirects:
+// a login page reached through one answers 200, which would pass for success.
 var client = newClient()
 
 func newClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = responseTimeout
-	return &http.Client{Transport: transport}
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // CheckAPI verifies that the Paperless-ngx API is reachable and the token is valid.
@@ -42,19 +48,24 @@ func CheckAPI(paperlessURL string, token string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 	defer cancel()
 
-	url := strings.TrimRight(paperlessURL, "/") + "/api/"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	root := strings.TrimRight(paperlessURL, "/") + "/api/"
+	resp, err := getAPI(ctx, root, token)
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
+		return err
 	}
-	req.Header.Set("Authorization", "Token "+token)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("connecting to paperless: %w", err)
+	// Current Paperless-ngx versions redirect the API root to the schema view,
+	// before checking the token. Only that redirect is followed.
+	if schema, ok := schemaRedirect(resp); ok {
+		_ = resp.Body.Close()
+		if resp, err = getAPI(ctx, schema, token); err != nil {
+			return err
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if isRedirect(resp) {
+		return redirectError(resp)
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("authentication failed (HTTP %d)", resp.StatusCode)
 	}
@@ -63,6 +74,47 @@ func CheckAPI(paperlessURL string, token string) error {
 	}
 
 	return nil
+}
+
+// schemaRedirect returns the address of the schema view if resp redirects there.
+func schemaRedirect(resp *http.Response) (string, bool) {
+	location, err := resp.Location()
+	if err != nil || !isRedirect(resp) {
+		return "", false
+	}
+	schema, err := resp.Request.URL.Parse("schema/view/")
+	if err != nil || location.String() != schema.String() {
+		return "", false
+	}
+	return schema.String(), true
+}
+
+func getAPI(ctx context.Context, url, token string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	req.Header.Set("Authorization", "Token "+token)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("connecting to paperless: %w", err)
+	}
+	return resp, nil
+}
+
+func isRedirect(resp *http.Response) bool {
+	return resp.StatusCode >= 300 && resp.StatusCode < 400
+}
+
+// redirectError describes a redirect that was not followed. The query is left
+// out because login redirects can carry session details.
+func redirectError(resp *http.Response) error {
+	target := "an unknown location"
+	if location, err := resp.Location(); err == nil {
+		target = location.Scheme + "://" + location.Host + location.Path
+	}
+	return fmt.Errorf("unexpected redirect to %s (HTTP %d): check that paperless_url is the final address and is not behind a login page", target, resp.StatusCode)
 }
 
 // IngestAPI uploads a file to Paperless-ngx via the REST API.
@@ -112,6 +164,9 @@ func IngestAPI(filePath string, paperlessURL string, token string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if isRedirect(resp) {
+		return redirectError(resp)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return fmt.Errorf("paperless API returned %d: %s", resp.StatusCode, string(body))
