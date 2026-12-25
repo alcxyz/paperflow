@@ -26,6 +26,9 @@ type Notifier struct {
 	ingested []*organizer.Result
 	failed   []*organizer.Result
 	timer    *time.Timer
+
+	// flushMu lets Close wait for a flush that is already sending.
+	flushMu sync.Mutex
 }
 
 // NewNotifier creates a Notifier from config. If notifications are disabled,
@@ -97,6 +100,9 @@ func (n *Notifier) Close() {
 
 // flush sends notifications for all pending results and clears the batches.
 func (n *Notifier) flush() {
+	n.flushMu.Lock()
+	defer n.flushMu.Unlock()
+
 	n.mu.Lock()
 	sorted := n.sorted
 	ingested := n.ingested

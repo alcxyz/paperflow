@@ -1,7 +1,9 @@
 package watcher
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -19,7 +21,12 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-const defaultSettleDelay = 2 * time.Second
+const (
+	defaultSettleDelay = 2 * time.Second
+	// rootCheckInterval is how often Run checks that it still watches the
+	// directory at WatchDir. Not every way of losing it causes an event.
+	rootCheckInterval = time.Minute
+)
 
 // Watcher monitors a directory for new files and processes them.
 type Watcher struct {
@@ -31,8 +38,14 @@ type Watcher struct {
 
 	settleDelay time.Duration
 
+	// existing describes the entries of watchDir when Run started, by name.
+	existing map[string]fs.FileInfo
+
 	mu      sync.Mutex
 	pending map[string]*pendingEvent
+	// active counts running handleEvent calls. It only grows from the event
+	// loop or, with mu held, from a pending timer.
+	active sync.WaitGroup
 }
 
 type pendingEvent struct {
@@ -73,7 +86,9 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 }
 
 // Run starts watching cfg.WatchDir for Create, Rename, and Write events.
-// It blocks until SIGINT or SIGTERM is received.
+// It blocks until SIGINT or SIGTERM is received, or returns an error when the
+// directory can no longer be watched. Files being processed are finished
+// first; a second signal ends the process without waiting for them.
 func (w *Watcher) Run() error {
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -81,7 +96,16 @@ func (w *Watcher) Run() error {
 	}
 	defer func() { _ = fsw.Close() }()
 
-	if err := fsw.Add(w.watchDir); err != nil {
+	// List the directory before watching it, so a file added in between is
+	// not mistaken for one that was already there.
+	root, err := os.Stat(w.watchDir)
+	if err == nil {
+		w.existing, err = listDir(w.watchDir)
+	}
+	if err == nil {
+		err = fsw.Add(w.watchDir)
+	}
+	if err != nil {
 		w.notifier.Send("Failed to start", fmt.Sprintf("Cannot watch %s: %v", w.watchDir, err))
 		return fmt.Errorf("watching %s: %w", w.watchDir, err)
 	}
@@ -121,40 +145,124 @@ func (w *Watcher) Run() error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	rootCheck := time.NewTicker(rootCheckInterval)
+	defer rootCheck.Stop()
+	rootLost := func() bool {
+		info, err := os.Stat(w.watchDir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("checking %s: %v", w.watchDir, err)
+			return false
+		}
+		return err != nil || !os.SameFile(info, root) || len(fsw.WatchList()) == 0
+	}
+
+	err = w.loop(fsw.Events, fsw.Errors, sigCh, rootCheck.C, rootLost)
+	signal.Stop(sigCh)
+	if err != nil {
+		log.Printf("stopping: %v", err)
+		w.notifier.Send("Stopped watching", err.Error())
+	}
+	w.shutdown()
+	return err
+}
+
+// loop handles events until a signal arrives (nil) or the watched directory is
+// lost (an error).
+func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-chan os.Signal, rootCheck <-chan time.Time, rootLost func() bool) error {
+	errRootLost := fmt.Errorf("%s was removed, renamed or unmounted: restore it and restart paperflow", w.watchDir)
 	for {
 		select {
-		case event, ok := <-fsw.Events:
+		case event, ok := <-events:
 			if !ok {
-				return nil
+				return errors.New("file watcher closed unexpectedly")
+			}
+			// The watch ends when the directory itself is removed or renamed,
+			// even if a directory with the same name exists again by now.
+			if event.Name == w.watchDir && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				return errRootLost
 			}
 			if event.Op&(fsnotify.Create|fsnotify.Rename|fsnotify.Write) == 0 {
 				continue
 			}
 			w.scheduleEvent(event.Name)
 
-		case err, ok := <-fsw.Errors:
+		case err, ok := <-errs:
 			if !ok {
-				return nil
+				return errors.New("file watcher closed unexpectedly")
 			}
 			log.Printf("watcher error: %v", err)
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				w.reconcile()
+			}
+
+		case <-rootCheck:
+			if rootLost() {
+				return errRootLost
+			}
 
 		case sig := <-sigCh:
 			log.Printf("received %s, shutting down", sig)
-			w.cancelPending()
-			w.archiver.Close()
-			w.notifier.Close()
 			return nil
 		}
 	}
 }
 
+// shutdown drops files that are still settling, waits for those being
+// processed, and then flushes the archive and notifications they add to.
+func (w *Watcher) shutdown() {
+	w.cancelPending()
+	w.active.Wait()
+	w.archiver.Close()
+	w.notifier.Close()
+}
+
+// reconcile schedules the files in the watched directory after events were
+// lost. Files that were already there when Run started and have not changed
+// since stay where they are, as they do without an overflow.
+func (w *Watcher) reconcile() {
+	entries, err := listDir(w.watchDir)
+	if err != nil {
+		log.Printf("rescanning %s: %v", w.watchDir, err)
+		return
+	}
+	log.Printf("events were lost, rescanning %s", w.watchDir)
+	for name, info := range entries {
+		old, ok := w.existing[name]
+		if ok && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) {
+			continue
+		}
+		w.scheduleEvent(filepath.Join(w.watchDir, name))
+	}
+}
+
+// listDir describes the regular files in dir by name.
+func listDir(dir string) (map[string]fs.FileInfo, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]fs.FileInfo)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue // Removed since the directory was read.
+		}
+		files[entry.Name()] = info
+	}
+	return files, nil
+}
+
 func (w *Watcher) scheduleEvent(path string) {
 	if w.settleDelay == 0 {
-		go w.handleEvent(path)
+		w.active.Go(func() { w.handleEvent(path) })
 		return
 	}
 
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if pending, ok := w.pending[path]; ok {
 		pending.timer.Stop()
 	}
@@ -167,12 +275,13 @@ func (w *Watcher) scheduleEvent(path string) {
 			return
 		}
 		delete(w.pending, path)
+		w.active.Add(1)
 		w.mu.Unlock()
+		defer w.active.Done()
 
 		w.handleEvent(path)
 	})
 	w.pending[path] = pending
-	w.mu.Unlock()
 }
 
 func (w *Watcher) cancelPending() {

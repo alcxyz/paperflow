@@ -169,3 +169,35 @@ func TestArchiver_MultipleFiles(t *testing.T) {
 		t.Fatalf("expected 3 archived files, got %d", len(entries))
 	}
 }
+
+func TestArchiver_CloseWaitsForRunningArchival(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "invoice.pdf")
+	if err := os.WriteFile(path, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewArchiver(t.TempDir(), "0s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, finish := make(chan struct{}), make(chan struct{})
+	a.move = func(_, dst string) (string, error) {
+		close(started)
+		<-finish
+		return dst, nil
+	}
+	a.Schedule(path)
+	<-started
+
+	closed := make(chan struct{})
+	go func() {
+		a.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Error("Close did not wait for the running archival")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	<-closed
+}

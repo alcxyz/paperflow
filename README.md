@@ -229,6 +229,8 @@ Starts watching the configured directory. This is the main runtime command. Runs
 
 On startup, paperflow sends a desktop notification confirming the watch directory and ingest mode. When using API ingestion, it verifies the Paperless API connection and token before starting the watcher.
 
+If the watch directory is removed, renamed or unmounted, paperflow stops with an error so that a service manager can restart it. On `Ctrl+C` or `SIGTERM` it finishes the files it is processing first; press `Ctrl+C` again to quit immediately.
+
 ### `paperflow service install|uninstall|status`
 
 Manages the system service:

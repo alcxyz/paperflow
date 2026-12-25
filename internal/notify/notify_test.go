@@ -316,3 +316,28 @@ func TestFlushReportsIngestFailures(t *testing.T) {
 		t.Errorf("failure notification = %q / %q", last.title, last.body)
 	}
 }
+
+func TestNotifierCloseWaitsForRunningFlush(t *testing.T) {
+	n, _ := newTestNotifier("1ms")
+	started, finish := make(chan struct{}), make(chan struct{})
+	n.send = func(string, string, string) error {
+		close(started)
+		<-finish
+		return nil
+	}
+	n.Notify(&organizer.Result{Filename: "test.pdf", Bucket: "pdf", Year: "2026", Month: "04"})
+	<-started
+
+	closed := make(chan struct{})
+	go func() {
+		n.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Error("Close did not wait for the notification being sent")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	<-closed
+}

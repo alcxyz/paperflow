@@ -1,12 +1,17 @@
 package watcher
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/ingest"
+	"github.com/alcxyz/paperflow/internal/organizer"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func testWatcher(t *testing.T, watchDir string) *Watcher {
@@ -314,6 +319,170 @@ func TestHandleEvent_SkipsSymlinks(t *testing.T) {
 			entries, err := os.ReadDir(dir)
 			if err != nil || len(entries) != 1 {
 				t.Errorf("unexpected sorting output: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func TestLoop_OverflowRescansDirectory(t *testing.T) {
+	tmp := t.TempDir()
+	w := testWatcher(t, tmp)
+	w.settleDelay = time.Millisecond
+	old := filepath.Join(tmp, "old.pdf")
+	changed := filepath.Join(tmp, "changed.pdf")
+	writeTestFile(t, old, []byte("data"))
+	writeTestFile(t, changed, []byte("data"))
+	var err error
+	if w.existing, err = listDir(tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	errs := make(chan error)
+	sigCh := make(chan os.Signal)
+	done := make(chan error)
+	go func() {
+		done <- w.loop(make(chan fsnotify.Event), errs, sigCh, nil, nil)
+	}()
+
+	// None of these changes is reported as an event.
+	missed := filepath.Join(tmp, "missed.pdf")
+	hidden := filepath.Join(tmp, ".hidden.pdf")
+	writeTestFile(t, missed, []byte("data"))
+	writeTestFile(t, hidden, []byte("data"))
+	writeTestFile(t, changed, []byte("new data"))
+	errs <- fmt.Errorf("synthetic: %w", fsnotify.ErrEventOverflow)
+
+	waitFor(t, 5*time.Second, func() bool { return !exists(missed) && !exists(changed) })
+	sigCh <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Errorf("loop: %v", err)
+	}
+	w.shutdown()
+	if !exists(old) {
+		t.Error("a file that was there before the start should stay in place")
+	}
+	if !exists(hidden) {
+		t.Error("a hidden file should stay in place")
+	}
+}
+
+func TestRun_StopsWhenDirectoryIsLost(t *testing.T) {
+	tests := map[string]func(dir string) error{
+		"removed": os.RemoveAll,
+		"renamed": func(dir string) error { return os.Rename(dir, dir+".old") },
+		"replaced": func(dir string) error {
+			if err := os.Rename(dir, dir+".old"); err != nil {
+				return err
+			}
+			return os.Mkdir(dir, 0755)
+		},
+	}
+	for name, lose := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "inbox")
+			mkdirTest(t, dir)
+			w := testWatcher(t, dir)
+			w.settleDelay = time.Millisecond
+			done := make(chan error, 1)
+			go func() { done <- w.Run() }()
+
+			// A sorted file shows that the watch is active. Keep writing it,
+			// since a write before the watch starts causes no event.
+			waitFor(t, 5*time.Second, func() bool {
+				_ = os.WriteFile(filepath.Join(dir, "probe.pdf"), []byte("data"), 0644)
+				return exists(filepath.Join(dir, "pdf"))
+			})
+			if err := lose(dir); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("Run should report the lost directory")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run kept going without a directory to watch")
+			}
+		})
+	}
+}
+
+func TestLoop_ChecksDirectoryWithoutEvents(t *testing.T) {
+	w := testWatcher(t, t.TempDir())
+	check := make(chan time.Time)
+	lost := make(chan bool)
+	done := make(chan error)
+	go func() {
+		done <- w.loop(nil, nil, nil, check, func() bool { return <-lost })
+	}()
+
+	check <- time.Now()
+	lost <- false
+	check <- time.Now() // Received only if the loop is still running.
+	lost <- true
+	if err := <-done; err == nil {
+		t.Error("loop should report the lost directory")
+	}
+}
+
+// blockingIngester signals when an ingestion starts and finishes it on demand.
+type blockingIngester struct {
+	ingest.Ingester
+	started, finish chan struct{}
+}
+
+func (b *blockingIngester) Ingest(path string) error {
+	close(b.started)
+	<-b.finish
+	return b.Ingester.Ingest(path)
+}
+
+func TestShutdown_FinishesIngestionThenArchives(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			tmp := t.TempDir()
+			w := testWatcher(t, tmp)
+			w.settleDelay = delay
+			archiveDir := t.TempDir()
+			archiver, err := ingest.NewArchiver(archiveDir, "1h")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.archiver = archiver
+			ingester := &blockingIngester{
+				Ingester: &ingest.DirectoryIngester{Dir: t.TempDir(), Archiver: archiver},
+				started:  make(chan struct{}),
+				finish:   make(chan struct{}),
+			}
+			w.organizer = organizer.NewOrganizer(w.config, ingester)
+
+			src := filepath.Join(tmp, "invoice.pdf")
+			writeTestFile(t, src, []byte("data"))
+			w.scheduleEvent(src)
+			<-ingester.started
+
+			done := make(chan struct{})
+			go func() {
+				w.shutdown()
+				close(done)
+			}()
+			select {
+			case <-done:
+				t.Error("shutdown did not wait for the running ingestion")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(ingester.finish)
+			<-done
+
+			entries, err := os.ReadDir(archiveDir)
+			if err != nil || len(entries) != 1 {
+				t.Errorf("archive = %v, %v; want the ingested file", entries, err)
 			}
 		})
 	}

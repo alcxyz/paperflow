@@ -19,3 +19,4 @@ or retired ADRs, are kept in the [archive](archive/README.md).
 | [ADR-013](ADR-013-systemd-path-injection.md) | Inject PATH into generated systemd unit | service |
 | [ADR-014](ADR-014-ingest-archive.md) | Archive ingested files from consume directory | ingest |
 | [ADR-015](ADR-015-development-build-identity.md) | Identify development builds by source revision | build |
+| [ADR-016](ADR-016-watcher-recovery.md) | Rescan after lost events, stop when the watch directory is lost | watcher |

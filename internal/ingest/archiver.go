@@ -17,9 +17,12 @@ import (
 type Archiver struct {
 	archiveDir string
 	delay      time.Duration
+	move       func(src, dst string) (string, error)
 
 	mu      sync.Mutex
 	pending map[string]*time.Timer
+	// active counts running archiveFile calls. Timers add to it with mu held.
+	active sync.WaitGroup
 }
 
 // NewArchiver creates an Archiver. If archiveDir is empty, it returns nil
@@ -35,6 +38,7 @@ func NewArchiver(archiveDir string, delayStr string) (*Archiver, error) {
 	return &Archiver{
 		archiveDir: archiveDir,
 		delay:      delay,
+		move:       fileops.Move,
 		pending:    make(map[string]*time.Timer),
 	}, nil
 }
@@ -51,38 +55,45 @@ func (a *Archiver) Schedule(ingestPath string) {
 	if prev, ok := a.pending[ingestPath]; ok {
 		prev.Stop()
 	}
-	timer := time.AfterFunc(a.delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(a.delay, func() {
+		a.mu.Lock()
+		if a.pending[ingestPath] != timer {
+			a.mu.Unlock()
+			return
+		}
+		delete(a.pending, ingestPath)
+		a.active.Add(1)
+		a.mu.Unlock()
+		defer a.active.Done()
+
 		a.archiveFile(ingestPath)
 	})
 	a.pending[ingestPath] = timer
 	log.Printf("archive scheduled for %s in %s", filepath.Base(ingestPath), a.delay)
 }
 
-// Close flushes all pending archives immediately (for graceful shutdown).
+// Close archives all pending files immediately and waits for archiving that is
+// already running (for graceful shutdown). Nothing may be scheduled after it.
 func (a *Archiver) Close() {
 	if a == nil {
 		return
 	}
 
 	a.mu.Lock()
-	pending := make(map[string]*time.Timer, len(a.pending))
-	for k, v := range a.pending {
-		pending[k] = v
-	}
+	pending := a.pending
+	a.pending = make(map[string]*time.Timer)
 	a.mu.Unlock()
 
 	for path, timer := range pending {
 		timer.Stop()
 		a.archiveFile(path)
 	}
+	a.active.Wait()
 }
 
 // archiveFile moves a single file from the ingest dir to the archive dir.
 func (a *Archiver) archiveFile(ingestPath string) {
-	a.mu.Lock()
-	delete(a.pending, ingestPath)
-	a.mu.Unlock()
-
 	filename := filepath.Base(ingestPath)
 
 	// File may already be consumed by Paperless.
@@ -99,7 +110,7 @@ func (a *Archiver) archiveFile(ingestPath string) {
 	ts := time.Now().Format("20060102-150405")
 	archiveName := fmt.Sprintf("%s_%s", ts, filename)
 	destPath := filepath.Join(a.archiveDir, archiveName)
-	destPath, err := fileops.Move(ingestPath, destPath)
+	destPath, err := a.move(ingestPath, destPath)
 	if err != nil {
 		log.Printf("archive: failed to move %s: %v", filename, err)
 		return

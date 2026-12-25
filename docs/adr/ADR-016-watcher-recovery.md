@@ -1,0 +1,26 @@
+# ADR-016: Rescan after lost events, stop when the watch directory is lost
+
+**Status:** Accepted
+**Date:** 2026-12-25
+**Applies to:** `internal/watcher/watcher.go`
+
+## Context
+
+The operating system drops file events when too many arrive at once, and reports only that some were lost. It also ends the watch when the watched directory is removed, renamed or unmounted. In both cases paperflow kept running and looked healthy while new files stayed unsorted ([#21](https://github.com/alcxyz/paperflow/issues/21)).
+
+## Decision
+
+- **Lost events:** list the watch directory again and process its files as if their events had arrived. Files that were already there when paperflow started, and have not changed since, stay where they are.
+- **Lost directory:** stop with an error and a notification. Paperflow notices this from the event for the directory itself, and checks once a minute that the path still names the directory it started with, because an unmount or a renamed parent directory causes no event.
+- **Shutdown:** drop files that are still settling, finish the files being processed, then flush the archive, then the notifications. A second interrupt ends the process at once.
+
+## Alternatives Considered
+
+- **Wait for the directory and watch it again:** Paperflow would have to decide how long to wait and which files in the returned directory are new. The generated systemd and launchd services restart it after an error anyway.
+- **Rescan regularly:** Would also find lost events, but would list large directories for nothing most of the time.
+- **Process every file on a rescan:** Simpler, but an overflow would then sort files the user had deliberately left in place before starting paperflow.
+
+## Consequences
+
+- Files that arrive while the directory is unavailable or paperflow is restarting are not processed until they change or are added again, as for any file that is there at startup.
+- Shutdown can take as long as a running upload. A service manager may end the process earlier when its own stop timeout expires.
