@@ -27,9 +27,10 @@ var retryDelay = 5 * time.Second
 
 const (
 	defaultSettleDelay = 2 * time.Second
-	// rootCheckInterval is how often Run checks that it still watches the
-	// directory at WatchDir. Not every way of losing it causes an event.
-	rootCheckInterval = time.Minute
+	// defaultRootCheckInterval is how often Run checks that it still watches
+	// the directory at WatchDir. Not every way of losing it causes an event.
+	// On Windows a rename never does.
+	defaultRootCheckInterval = time.Minute
 )
 
 // Watcher monitors a directory for new files and processes them.
@@ -40,8 +41,11 @@ type Watcher struct {
 	notifier  *notify.Notifier
 	archiver  *ingest.Archiver
 
-	settleDelay time.Duration
+	settleDelay       time.Duration
+	rootCheckInterval time.Duration
 
+	// root identifies the directory that Run watches.
+	root fs.FileInfo
 	// existing describes the entries of watchDir when Run started, by name.
 	existing map[string]fs.FileInfo
 
@@ -79,13 +83,14 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		return nil, err
 	}
 	return &Watcher{
-		config:      cfg,
-		watchDir:    filepath.Clean(cfg.WatchDir),
-		organizer:   organizer.NewOrganizer(cfg, ingester),
-		notifier:    notify.NewNotifier(cfg),
-		archiver:    archiver,
-		settleDelay: settleDelay,
-		pending:     make(map[string]*pendingEvent),
+		config:            cfg,
+		watchDir:          filepath.Clean(cfg.WatchDir),
+		organizer:         organizer.NewOrganizer(cfg, ingester),
+		notifier:          notify.NewNotifier(cfg),
+		archiver:          archiver,
+		settleDelay:       settleDelay,
+		rootCheckInterval: defaultRootCheckInterval,
+		pending:           make(map[string]*pendingEvent),
 	}, nil
 }
 
@@ -102,7 +107,7 @@ func (w *Watcher) Run() error {
 
 	// List the directory before watching it, so a file added in between is
 	// not mistaken for one that was already there.
-	root, err := os.Stat(w.watchDir)
+	w.root, err = statDir(w.watchDir)
 	if err == nil {
 		w.existing, err = listDir(w.watchDir)
 	}
@@ -151,16 +156,9 @@ func (w *Watcher) Run() error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
-	rootCheck := time.NewTicker(rootCheckInterval)
+	rootCheck := time.NewTicker(w.rootCheckInterval)
 	defer rootCheck.Stop()
-	rootLost := func() bool {
-		info, err := os.Stat(w.watchDir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			log.Printf("checking %s: %v", w.watchDir, err)
-			return false
-		}
-		return err != nil || !os.SameFile(info, root) || len(fsw.WatchList()) == 0
-	}
+	rootLost := func() bool { return w.rootReplaced() || len(fsw.WatchList()) == 0 }
 
 	err = w.loop(fsw.Events, fsw.Errors, sigCh, rootCheck.C, rootLost)
 	signal.Stop(sigCh)
@@ -226,6 +224,9 @@ func (w *Watcher) shutdown() {
 // lost. Files that were already there when Run started and have not changed
 // since stay where they are, as they do without an overflow.
 func (w *Watcher) reconcile() {
+	if w.rootReplaced() {
+		return // the next check stops Run
+	}
 	entries, err := listDir(w.watchDir)
 	if err != nil {
 		log.Printf("rescanning %s: %v", w.watchDir, err)
@@ -239,6 +240,34 @@ func (w *Watcher) reconcile() {
 		}
 		w.scheduleEvent(filepath.Join(w.watchDir, name))
 	}
+}
+
+// rootReplaced reports whether watchDir no longer names the directory that Run
+// started to watch.
+func (w *Watcher) rootReplaced() bool {
+	if w.root == nil {
+		return false
+	}
+	info, err := os.Stat(w.watchDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("checking %s: %v", w.watchDir, err)
+		return false
+	}
+	return err != nil || !os.SameFile(info, w.root)
+}
+
+// statDir describes dir, including the identity that os.SameFile compares. On
+// Windows, os.Stat leaves reading the identity to the first comparison, by which
+// time another directory can have the same name.
+func statDir(dir string) (fs.FileInfo, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, info) {
+		return nil, fmt.Errorf("cannot identify %s", dir)
+	}
+	return info, nil
 }
 
 // listDir describes the regular files in dir by name.
@@ -320,6 +349,12 @@ func (w *Watcher) handleEvent(path string) {
 			log.Printf("skipping excluded file: %s", filename)
 			return
 		}
+	}
+
+	// An event or a settling file can outlive the directory it was for.
+	if w.rootReplaced() {
+		log.Printf("skipping %s: %s is no longer the watched directory", filename, w.watchDir)
+		return
 	}
 
 	// Check file exists (may have been moved by a prior event).

@@ -9,19 +9,18 @@ import (
 	"github.com/alcxyz/paperflow/internal/fileops"
 )
 
-// IngestDirectory copies the file to the configured ingest directory.
+// IngestDirectory copies file to the configured ingest directory under name.
 // It returns the destination path on success.
-func IngestDirectory(path string, ingestDir string) (string, error) {
+func IngestDirectory(file *os.File, name string, ingestDir string) (string, error) {
 	if err := os.MkdirAll(ingestDir, 0755); err != nil {
 		return "", fmt.Errorf("creating ingest directory: %w", err)
 	}
 
-	filename := filepath.Base(path)
-	destPath, err := fileops.Copy(path, filepath.Join(ingestDir, filename))
+	destPath, err := fileops.Copy(file, filepath.Join(ingestDir, name))
 	if err != nil {
 		return "", err
 	}
 
-	log.Printf("ingested %s -> %s", filename, destPath)
+	log.Printf("ingested %s -> %s", name, destPath)
 	return destPath, nil
 }

@@ -2,10 +2,12 @@ package organizer
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
 	"github.com/alcxyz/paperflow/internal/ingest"
@@ -249,7 +251,7 @@ func TestProcessFile_MiscNotIngested(t *testing.T) {
 
 type failingIngester struct{}
 
-func (failingIngester) Ingest(string) error { return errors.New("paperless unavailable") }
+func (failingIngester) Ingest(*os.File, string) error { return errors.New("paperless unavailable") }
 
 func TestProcessFile_IngestFailure(t *testing.T) {
 	tmp := t.TempDir()
@@ -305,5 +307,41 @@ func TestProcessFile_RejectsNonRegularFiles(t *testing.T) {
 				t.Errorf("unexpected output directory: %v", err)
 			}
 		})
+	}
+}
+
+// replacingIngester puts another document at path before it reads the file.
+type replacingIngester struct {
+	path string
+	got  string
+}
+
+func (r *replacingIngester) Ingest(file *os.File, _ string) error {
+	if err := os.Rename(r.path, r.path+".old"); err != nil {
+		return err
+	}
+	if err := os.WriteFile(r.path, []byte("another document"), 0644); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(file)
+	r.got = string(data)
+	return err
+}
+
+func TestProcessFile_IngestsTheSortedFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "scan.pdf")
+	if err := os.WriteFile(src, []byte("the document"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	sorted := filepath.Join(dir, "pdf", now.Format("2006"), now.Format("01"), "scan.pdf")
+	ingester := &replacingIngester{path: sorted}
+	result, err := NewOrganizer(testConfig(dir), ingester).ProcessFile(src)
+	if err != nil || !result.Ingested {
+		t.Fatalf("ProcessFile = %+v, %v", result, err)
+	}
+	if ingester.got != "the document" {
+		t.Errorf("ingested %q, want the document that was sorted", ingester.got)
 	}
 }

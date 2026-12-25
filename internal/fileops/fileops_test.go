@@ -3,6 +3,7 @@ package fileops
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func TestCopy(t *testing.T) {
 	}
 
 	dst := filepath.Join(outDir, "dst.pdf")
-	got, err := Copy(src, dst)
+	got, err := copyPath(src, dst)
 	if err != nil {
 		t.Fatalf("Copy: %v", err)
 	}
@@ -81,7 +82,7 @@ func TestCopy(t *testing.T) {
 func TestCopyMissingSourceLeavesNoTempFile(t *testing.T) {
 	dir := t.TempDir()
 
-	if _, err := Copy(filepath.Join(dir, "missing.pdf"), filepath.Join(dir, "dst.pdf")); err == nil {
+	if _, err := copyPath(filepath.Join(dir, "missing.pdf"), filepath.Join(dir, "dst.pdf")); err == nil {
 		t.Fatal("Copy should fail for a missing source")
 	}
 	if names := dirNames(t, dir); len(names) != 0 {
@@ -96,7 +97,7 @@ func TestCopyNeverReplacesExistingFile(t *testing.T) {
 	writeFile(t, src, "new")
 	writeFile(t, dst, "old")
 
-	got, err := Copy(src, dst)
+	got, err := copyPath(src, dst)
 	if err != nil {
 		t.Fatalf("Copy: %v", err)
 	}
@@ -122,7 +123,7 @@ func TestConcurrentCopiesKeepEveryFile(t *testing.T) {
 		src := filepath.Join(dir, fmt.Sprintf("src%d", i))
 		writeFile(t, src, fmt.Sprint(i))
 		wg.Go(func() {
-			if _, err := Copy(src, dst); err != nil {
+			if _, err := copyPath(src, dst); err != nil {
 				errs <- err
 			}
 		})
@@ -226,7 +227,7 @@ func TestCopyFailsOnUnsearchableDir(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := Copy(src, filepath.Join(locked, "dst.pdf"))
+		_, err := copyPath(src, filepath.Join(locked, "dst.pdf"))
 		done <- err
 	}()
 
@@ -265,7 +266,7 @@ func TestCopyPreservesPermissions(t *testing.T) {
 			if err := os.Chmod(src, mode); err != nil {
 				t.Fatal(err)
 			}
-			dst, err := Copy(src, filepath.Join(dir, "copy.pdf"))
+			dst, err := copyPath(src, filepath.Join(dir, "copy.pdf"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -312,10 +313,16 @@ func TestRemoveCopied(t *testing.T) {
 			dir := t.TempDir()
 			src := filepath.Join(dir, "invoice.pdf")
 			writeFile(t, src, "document")
-			copyPath, copied, err := copyUnique(src, filepath.Join(t.TempDir(), "invoice.pdf"))
+			in, err := os.Open(src)
 			if err != nil {
 				t.Fatal(err)
 			}
+			placed, copied, err := copyUnique(in, filepath.Join(t.TempDir(), "invoice.pdf"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = in.Close()
 
 			tt.change(t, src)
 			err = removeCopied(src, copied)
@@ -323,7 +330,7 @@ func TestRemoveCopied(t *testing.T) {
 				t.Fatalf("removeCopied: %v", err)
 			}
 
-			if content := readFile(t, copyPath); content != "document" {
+			if content := readFile(t, placed); content != "document" {
 				t.Errorf("copy = %q, want document", content)
 			}
 			names := dirNames(t, dir)
@@ -335,6 +342,73 @@ func TestRemoveCopied(t *testing.T) {
 			}
 			if len(names) != 1 || readFile(t, src) != tt.want {
 				t.Errorf("source directory = %v, want only invoice.pdf with %q", names, tt.want)
+			}
+		})
+	}
+}
+
+func copyPath(src, dst string) (string, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = in.Close() }()
+	return Copy(in, dst)
+}
+
+func TestMoveOpen(t *testing.T) {
+	tests := []struct {
+		name    string
+		change  func(t *testing.T, src string)
+		wantErr error
+		sorted  string
+	}{
+		{"unchanged", func(*testing.T, string) {}, nil, "document"},
+		{"gone", func(t *testing.T, src string) {
+			if err := os.Rename(src, src+".old"); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrMoved, ""},
+		{"replaced", func(t *testing.T, src string) {
+			if err := os.Rename(src, src+".old"); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, src, "newer document")
+		}, ErrMoved, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, sorted := t.TempDir(), t.TempDir()
+			src := filepath.Join(dir, "scan.pdf")
+			writeFile(t, src, "document")
+			in, err := Open(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = in.Close() }()
+
+			// The change happens while the move waits for its turn.
+			placeMu.Lock()
+			done := make(chan error, 1)
+			go func() {
+				_, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"))
+				done <- err
+			}()
+			tt.change(t, src)
+			placeMu.Unlock()
+			if err := <-done; !errors.Is(err, tt.wantErr) {
+				t.Fatalf("MoveOpen = %v, want %v", err, tt.wantErr)
+			}
+
+			if tt.wantErr != nil {
+				if names := dirNames(t, sorted); len(names) != 0 {
+					t.Errorf("sorted directory = %v, want empty", names)
+				}
+				return
+			}
+			data, err := io.ReadAll(in)
+			if err != nil || string(data) != tt.sorted || readFile(t, filepath.Join(sorted, "scan.pdf")) != tt.sorted {
+				t.Errorf("open file = %q, %v; want the moved file", data, err)
 			}
 		})
 	}

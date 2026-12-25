@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -389,6 +390,9 @@ func TestRun_StopsWhenDirectoryIsLost(t *testing.T) {
 			mkdirTest(t, dir)
 			w := testWatcher(t, dir)
 			w.settleDelay = time.Millisecond
+			if runtime.GOOS == "windows" {
+				w.rootCheckInterval = 50 * time.Millisecond
+			}
 			done := make(chan error, 1)
 			go func() { done <- w.Run() }()
 
@@ -398,9 +402,8 @@ func TestRun_StopsWhenDirectoryIsLost(t *testing.T) {
 				_ = os.WriteFile(filepath.Join(dir, "probe.pdf"), []byte("data"), 0644)
 				return exists(filepath.Join(dir, "pdf"))
 			})
-			if err := lose(dir); err != nil {
-				t.Fatal(err)
-			}
+			// Windows refuses this while the last probe is being moved.
+			waitFor(t, 5*time.Second, func() bool { return lose(dir) == nil })
 
 			select {
 			case err := <-done:
@@ -411,6 +414,29 @@ func TestRun_StopsWhenDirectoryIsLost(t *testing.T) {
 				t.Fatal("Run kept going without a directory to watch")
 			}
 		})
+	}
+}
+
+func TestHandleEvent_SkipsReplacedDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "inbox")
+	mkdirTest(t, dir)
+	w := testWatcher(t, dir)
+	var err error
+	if w.root, err = statDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	mkdirTest(t, dir)
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+
+	w.handleEvent(path)
+	w.reconcile()
+	w.shutdown()
+	if !exists(path) {
+		t.Error("a file in a directory that replaced the watched one should stay in place")
 	}
 }
 
@@ -438,10 +464,10 @@ type blockingIngester struct {
 	started, finish chan struct{}
 }
 
-func (b *blockingIngester) Ingest(path string) error {
+func (b *blockingIngester) Ingest(file *os.File, name string) error {
 	close(b.started)
 	<-b.finish
-	return b.Ingester.Ingest(path)
+	return b.Ingester.Ingest(file, name)
 }
 
 func TestShutdown_FinishesIngestionThenArchives(t *testing.T) {

@@ -111,7 +111,7 @@ func TestIngestAPI_Success(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := IngestAPI(srcFile, server.URL, "test-token"); err != nil {
+	if err := IngestAPI(openFile(t, srcFile), filepath.Base(srcFile), server.URL, "test-token"); err != nil {
 		t.Fatalf("IngestAPI: %v", err)
 	}
 
@@ -139,16 +139,9 @@ func TestIngestAPI_ServerRejectsUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := IngestAPI(srcFile, server.URL, "test-token")
+	err := IngestAPI(openFile(t, srcFile), filepath.Base(srcFile), server.URL, "test-token")
 	if err == nil {
 		t.Error("expected error for rejected upload")
-	}
-}
-
-func TestIngestAPI_FileNotFound(t *testing.T) {
-	err := IngestAPI("/nonexistent/file.pdf", "http://localhost", "token")
-	if err == nil {
-		t.Error("expected error for nonexistent file")
 	}
 }
 
@@ -168,7 +161,7 @@ func TestIngestAPI_TrailingSlashURL(t *testing.T) {
 	}
 
 	// URL with trailing slash should not cause double slash.
-	if err := IngestAPI(srcFile, server.URL+"/", "test-token"); err != nil {
+	if err := IngestAPI(openFile(t, srcFile), filepath.Base(srcFile), server.URL+"/", "test-token"); err != nil {
 		t.Fatalf("IngestAPI: %v", err)
 	}
 }
@@ -209,7 +202,7 @@ func TestAPIRejectsLoginRedirects(t *testing.T) {
 			server := loginServer(t, status)
 			for name, err := range map[string]error{
 				"CheckAPI":  CheckAPI(server.URL, "test-token"),
-				"IngestAPI": IngestAPI(src, server.URL, "test-token"),
+				"IngestAPI": IngestAPI(openFile(t, src), filepath.Base(src), server.URL, "test-token"),
 			} {
 				if err == nil {
 					t.Errorf("%s accepted a redirect to a login page", name)
@@ -277,7 +270,7 @@ func TestIngestAPI_SizeLimit(t *testing.T) {
 	if err := os.Truncate(src, maxUploadSize); err != nil {
 		t.Fatal(err)
 	}
-	if err := IngestAPI(src, server.URL, "test-token"); err != nil {
+	if err := IngestAPI(openFile(t, src), filepath.Base(src), server.URL, "test-token"); err != nil {
 		t.Errorf("upload at the limit: %v", err)
 	}
 	if received.Load() != maxUploadSize {
@@ -288,7 +281,7 @@ func TestIngestAPI_SizeLimit(t *testing.T) {
 	if err := os.Truncate(src, maxUploadSize+1); err != nil {
 		t.Fatal(err)
 	}
-	if err := IngestAPI(src, server.URL, "test-token"); !errors.Is(err, ErrTooLarge) {
+	if err := IngestAPI(openFile(t, src), filepath.Base(src), server.URL, "test-token"); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("upload over the limit: %v, want ErrTooLarge", err)
 	}
 	if received.Load() != 0 {
@@ -298,7 +291,7 @@ func TestIngestAPI_SizeLimit(t *testing.T) {
 	// It gets its answer even while another upload runs.
 	uploadMu.Lock()
 	done := make(chan error, 1)
-	go func() { done <- IngestAPI(src, server.URL, "test-token") }()
+	go func() { done <- IngestAPI(openFile(t, src), filepath.Base(src), server.URL, "test-token") }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, ErrTooLarge) {
@@ -331,7 +324,7 @@ func TestIngestAPI_OneUploadAtATime(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 5 {
 		wg.Go(func() {
-			if err := IngestAPI(src, server.URL, "test-token"); err != nil {
+			if err := IngestAPI(openFile(t, src), filepath.Base(src), server.URL, "test-token"); err != nil {
 				t.Errorf("IngestAPI: %v", err)
 			}
 		})

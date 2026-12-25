@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,36 +33,61 @@ var (
 // filesystems), it is copied and then removed. A file that replaced src, or a
 // change made to src, while it was being copied stays at src.
 func Move(src, dst string) (string, error) {
-	path, err := renameUnique(src, dst)
+	path, err := renameUnique(src, dst, nil)
 	if err == nil || errors.Is(err, errNoFreeName) {
 		return path, err
 	}
 
-	path, copied, err := copyUnique(src, dst)
+	in, err := os.Open(src)
 	if err != nil {
 		return "", err
 	}
-	return path, removeCopied(src, copied)
+	defer func() { _ = in.Close() }()
+	return moveCopy(in, dst)
 }
 
-// Copy copies src to dst, or to a free variant of dst if that name is taken,
+// MoveOpen is Move for a file that is already open, as returned by Open. It
+// moves nothing and returns ErrMoved when its path is gone or names another file:
+// an overlapping move, the user or a newer version has taken it.
+func MoveOpen(in *os.File, dst string) (string, error) {
+	info, err := in.Stat()
+	if err != nil {
+		return "", err
+	}
+	path, err := renameUnique(in.Name(), dst, info)
+	if err == nil || errors.Is(err, errNoFreeName) || errors.Is(err, ErrMoved) {
+		return path, err
+	}
+	return moveCopy(in, dst)
+}
+
+// moveCopy moves in by copying it.
+func moveCopy(in *os.File, dst string) (string, error) {
+	path, copied, err := copyUnique(in, dst)
+	if err != nil {
+		return "", err
+	}
+	return path, removeCopied(in.Name(), copied)
+}
+
+// Copy copies in to dst, or to a free variant of dst if that name is taken,
 // preserving permissions and keeping the modification time where the filesystem
 // allows, and returning the final path. The data is written to a hidden
 // temporary file in dst's directory and renamed into
 // place, so anything watching that directory never sees a partial file.
-func Copy(src, dst string) (string, error) {
-	path, _, err := copyUnique(src, dst)
+func Copy(in *os.File, dst string) (string, error) {
+	path, _, err := copyUnique(in, dst)
 	return path, err
 }
 
-// copyUnique implements Copy and also describes src as it was when opened.
-func copyUnique(src, dst string) (string, fs.FileInfo, error) {
-	tmpPath, info, err := copyToTemp(src, filepath.Dir(dst))
+// copyUnique implements Copy and also describes in as it was before the copy.
+func copyUnique(in *os.File, dst string) (string, fs.FileInfo, error) {
+	tmpPath, info, err := copyToTemp(in, filepath.Dir(dst))
 	if err != nil {
 		return "", nil, err
 	}
 
-	path, err := renameUnique(tmpPath, dst)
+	path, err := renameUnique(tmpPath, dst, nil)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		return "", nil, err
@@ -85,7 +111,7 @@ func removeCopied(src string, copied fs.FileInfo) error {
 	if err == nil && os.SameFile(info, copied) && info.Size() == copied.Size() && info.ModTime().Equal(copied.ModTime()) {
 		return os.Remove(claimed)
 	}
-	if _, restoreErr := renameUnique(claimed, src); restoreErr != nil {
+	if _, restoreErr := renameUnique(claimed, src, nil); restoreErr != nil {
 		return fmt.Errorf("%s changed while it was copied and is kept as %s: %w", src, claimed, restoreErr)
 	}
 	return err
@@ -106,15 +132,10 @@ func claim(path string) (string, error) {
 	return "", fmt.Errorf("claiming %s: too many collisions", path)
 }
 
-// copyToTemp copies src into a new hidden temporary file in dir and returns
-// its path and a description of src as it was before the copy.
-func copyToTemp(src, dir string) (string, fs.FileInfo, error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return "", nil, err
-	}
-	defer func() { _ = in.Close() }()
-
+// copyToTemp copies in into a new hidden temporary file in dir and returns its
+// path and a description of in as it was before the copy. It reads all of in
+// without moving its read position.
+func copyToTemp(in *os.File, dir string) (string, fs.FileInfo, error) {
 	info, err := in.Stat()
 	if err != nil {
 		return "", nil, err
@@ -126,7 +147,7 @@ func copyToTemp(src, dir string) (string, fs.FileInfo, error) {
 	}
 	tmpPath := tmp.Name()
 
-	_, err = io.Copy(tmp, in)
+	_, err = io.Copy(tmp, io.NewSectionReader(in, 0, math.MaxInt64))
 	// Permission preservation is required; a mode error fails the copy.
 	if err == nil {
 		err = tmp.Chmod(info.Mode().Perm())
@@ -163,12 +184,23 @@ func hiddenName() string {
 
 var errNoFreeName = errors.New("no free destination name")
 
+// ErrMoved reports that a path no longer names the file that was opened there.
+var ErrMoved = errors.New("no longer the file that was opened")
+
 // renameUnique renames src to the first name derived from dst that does not
-// exist and returns that name. A rename keeps Paperless-ngx's inotify
+// exist and returns that name. If want is given, src must still be that file; the
+// check comes after waiting for other placements, which can take a while. A rename keeps Paperless-ngx's inotify
 // consumer informed (IN_MOVED_TO), unlike a hard link.
-func renameUnique(src, dst string) (string, error) {
+func renameUnique(src, dst string, want fs.FileInfo) (string, error) {
 	placeMu.Lock()
 	defer placeMu.Unlock()
+
+	if want != nil {
+		info, err := os.Lstat(src)
+		if err != nil || !os.SameFile(info, want) {
+			return "", fmt.Errorf("%s: %w", src, ErrMoved)
+		}
+	}
 
 	ts := time.Now().Unix()
 	for n := range maxAttempts {

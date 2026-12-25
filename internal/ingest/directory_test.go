@@ -20,7 +20,7 @@ func TestIngestDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	destPath, err := IngestDirectory(srcFile, ingestDir)
+	destPath, err := IngestDirectory(openFile(t, srcFile), filepath.Base(srcFile), ingestDir)
 	if err != nil {
 		t.Fatalf("IngestDirectory: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestIngestDirectory_Collision(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := IngestDirectory(srcFile, ingestDir); err != nil {
+	if _, err := IngestDirectory(openFile(t, srcFile), filepath.Base(srcFile), ingestDir); err != nil {
 		t.Fatalf("IngestDirectory: %v", err)
 	}
 
@@ -88,7 +88,7 @@ func TestIngestDirectory_CreatesDir(t *testing.T) {
 	}
 
 	ingestDir := filepath.Join(tmp, "new", "nested", "ingest")
-	if _, err := IngestDirectory(srcFile, ingestDir); err != nil {
+	if _, err := IngestDirectory(openFile(t, srcFile), filepath.Base(srcFile), ingestDir); err != nil {
 		t.Fatalf("IngestDirectory: %v", err)
 	}
 
@@ -106,7 +106,7 @@ func TestIngestDirectory_LeavesNoTempFiles(t *testing.T) {
 	}
 
 	ingestDir := filepath.Join(tmp, "ingest")
-	if _, err := IngestDirectory(srcFile, ingestDir); err != nil {
+	if _, err := IngestDirectory(openFile(t, srcFile), filepath.Base(srcFile), ingestDir); err != nil {
 		t.Fatalf("IngestDirectory: %v", err)
 	}
 
@@ -119,4 +119,14 @@ func TestIngestDirectory_LeavesNoTempFiles(t *testing.T) {
 			t.Errorf("unexpected leftover file %q", e.Name())
 		}
 	}
+}
+
+func openFile(t *testing.T, path string) *os.File {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return file
 }

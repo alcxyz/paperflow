@@ -128,16 +128,10 @@ func redirectError(resp *http.Response) error {
 	return fmt.Errorf("unexpected redirect to %s (HTTP %d): check that paperless_url is the final address and is not behind a login page", target, resp.StatusCode)
 }
 
-// IngestAPI uploads a file to Paperless-ngx via the REST API. It waits for an
+// IngestAPI uploads file under filename to Paperless-ngx via the REST API. It waits for an
 // upload that is already running. A file over maxUploadSize is not uploaded and
 // gives ErrTooLarge.
-func IngestAPI(filePath string, paperlessURL string, token string) error {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("opening file: %w", err)
-	}
-	defer func() { _ = file.Close() }()
-
+func IngestAPI(file *os.File, filename string, paperlessURL string, token string) error {
 	// Answer for a file that is too large without waiting or reading it.
 	info, err := file.Stat()
 	if err != nil {
@@ -147,7 +141,6 @@ func IngestAPI(filePath string, paperlessURL string, token string) error {
 		return ErrTooLarge
 	}
 
-	filename := filepath.Base(filePath)
 	// The log shows which uploads were still waiting if the process is ended.
 	if !uploadMu.TryLock() {
 		log.Printf("%s waits for other uploads", filename)
