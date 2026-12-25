@@ -79,8 +79,13 @@ jobs:
 
   release:
     name: Release
-    needs: check
+    needs: [check, windows]
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # Release one version at a time, so an older one cannot replace the packages
+    # of a newer one that was published while it was still being built.
+    concurrency:
+      group: release-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -105,26 +110,15 @@ jobs:
       - name: Validate release archives
         run: |
           set -euo pipefail
-          for tarball in dist/*.tar.gz; do
-            echo "==> Checking $tarball"
-
-            contents=$(tar tzf "$tarball")
-
-            if echo "$contents" | grep -qx '\./$\|^\.'; then
-              echo "FAIL: $tarball contains a '.' directory entry"
-              echo "$contents" | head -20
-              exit 1
-            fi
-
-            for f in paperflow README.md LICENSE; do
-              if ! echo "$contents" | grep -q "$f"; then
-                echo "FAIL: $tarball missing $f"
-                echo "$contents"
-                exit 1
-              fi
-            done
-
-            echo "  OK"
+          for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            case "$platform" in
+              windows_*) archive=$(ls dist/*_"$platform".zip) list=(unzip -Z1) binary=paperflow.exe ;;
+              *) archive=$(ls dist/*_"$platform".tar.gz) list=(tar tzf) binary=paperflow ;;
+            esac
+            echo "==> Checking $archive"
+            # Exactly these files, without a '.' directory entry.
+            contents=$("${list[@]}" "$archive")
+            diff <(printf '%s\n' LICENSE README.md "$binary") <(LC_ALL=C sort <<<"$contents")
           done
 
       - name: Mint Homebrew tap token

@@ -4,8 +4,9 @@
 #
 # An existing tag normally means that the version is released. The exception is
 # a re-run of the workflow run that created the tag but did not finish
-# publishing: it resumes the release if the tag still names this commit and no
-# newer version is tagged. Resuming an older one would downgrade the packages.
+# publishing: it resumes the release if the tag still names this commit.
+# Nothing is published once a newer version is tagged, because that would
+# downgrade the packages.
 set -euo pipefail
 
 version="v$(cat VERSION)"
@@ -27,6 +28,11 @@ publish() {
 # For an annotated tag, the peeled entry (^{}) comes last and names the commit.
 tag_commit=$(git ls-remote origin "refs/tags/$version" "refs/tags/$version^{}" | awk 'END { print $1 }')
 
+newest=$(git ls-remote --refs origin 'refs/tags/v*' | sed -nE 's|.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | sort -V | tail -n 1)
+if [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+  skip "Not releasing $version, because $newest is newer."
+fi
+
 if [ -z "$tag_commit" ]; then
   git tag "$version" "$GITHUB_SHA"
   git push origin "refs/tags/$version"
@@ -39,11 +45,6 @@ if [ "$tag_commit" != "$GITHUB_SHA" ]; then
 fi
 if [ "$GITHUB_RUN_ATTEMPT" -le 1 ]; then
   skip "Tag $version already exists. Re-run the workflow run that created it to resume a failed release."
-fi
-
-newest=$(git ls-remote --refs origin 'refs/tags/v*' | sed -nE 's|.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | sort -V | tail -n 1)
-if [ "$newest" != "$version" ]; then
-  skip "Not resuming $version, because $newest is newer."
 fi
 
 released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \

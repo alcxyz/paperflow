@@ -2,7 +2,7 @@
 
 A file organizer and [Paperless-ngx](https://docs.paperless-ngx.com/) ingestion tool. Watches a directory for new files, sorts them into structured subdirectories by type and date, and optionally ingests them into Paperless-ngx via local directory or API.
 
-Single binary. Cross-platform (Linux and macOS). No race conditions. Batched notifications.
+Single binary for Linux and macOS, with [experimental Windows support](#windows-experimental). No race conditions. Batched notifications.
 
 ## How it works
 
@@ -28,7 +28,7 @@ POST /api/documents/post_document/  (API mode)
 
 ## Features
 
-- **File watching** -- monitors a directory for new or moved files using OS-native events (inotify on Linux, FSEvents on macOS)
+- **File watching** -- monitors a directory for new or moved files using OS-native events (inotify on Linux, kqueue on macOS, ReadDirectoryChangesW on Windows)
 - **Configurable type-based sorting** -- files are moved into subdirectories based on extension, fully customizable via config
 - **Date-based structure** -- sorted files are placed in `<type>/<year>/<month>/` based on the file's modification time
 - **Paperless ingestion** -- ingestible file types are forwarded to Paperless-ngx via one of:
@@ -43,8 +43,8 @@ POST /api/documents/post_document/  (API mode)
 - **Settle delay** -- waits until a file has been quiet for `settle_delay` (default `2s`) before processing it, coalescing duplicate filesystem events and giving slow writers time to finish
 - **Exclude patterns** -- glob-based patterns to ignore files (e.g. `*.tmp`, `~$*`)
 - **Interactive setup** -- `paperflow init` walks you through configuration
-- **Service installer** -- `paperflow service install` sets up systemd (Linux) or launchd (macOS) automatically
-- **XDG-compliant** -- config stored in `~/.config/paperflow/`
+- **Service installer** -- `paperflow service install` sets up systemd (Linux), launchd (macOS) or a scheduled task (Windows) automatically
+- **XDG-compliant** -- config stored in `~/.config/paperflow/` (`%AppData%\paperflow\` on Windows)
 
 ## Installation
 
@@ -87,7 +87,25 @@ go build -o paperflow ./cmd/paperflow
 
 ### GitHub releases
 
-Pre-built binaries for Linux and macOS (amd64/arm64) are available on the [releases page](https://github.com/alcxyz/paperflow/releases).
+Pre-built binaries for Linux, macOS and Windows (amd64/arm64) are available on the [releases page](https://github.com/alcxyz/paperflow/releases).
+
+### Windows (experimental)
+
+Windows support is tested automatically on Windows Server, but nobody has confirmed it on a desktop yet. Please [report](https://github.com/alcxyz/paperflow/issues/7) what works and what does not, in particular whether notifications appear.
+
+1. Download the `windows` zip file for your processor from the [releases page](https://github.com/alcxyz/paperflow/releases) and extract `paperflow.exe` to a permanent folder, for example `%LocalAppData%\Programs\paperflow`.
+2. In a terminal in that folder, run `.\paperflow.exe init`, then `.\paperflow.exe validate`.
+3. Run `.\paperflow.exe service install` to start paperflow now and at each logon.
+
+The program is not signed, so Windows may warn before it runs it for the first time. To update, run `.\paperflow.exe service uninstall`, replace `paperflow.exe` and run `.\paperflow.exe service install` again, with the same flags as before.
+
+What differs from Linux and macOS:
+
+- The config and token are in `%AppData%\paperflow\`, and the log and state in `%LocalAppData%\paperflow\`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` change this too.
+- Paths in `config.toml` need single quotes, doubled backslashes or forward slashes: `'C:\Scans'`, `"C:\\Scans"` or `"C:/Scans"`. `~` works as well.
+- If OneDrive backs up your Documents folder, that folder is not `~/Documents`. Use its real path, for example `~/OneDrive/Documents`.
+- Most programs keep a file from being moved while they have it open. paperflow then tries again every 30 seconds until the file is closed.
+- If the watch directory is renamed, paperflow can take a minute to notice.
 
 ## Quick start
 
@@ -167,11 +185,11 @@ Set `paperless_url` to the final address of Paperless-ngx. API requests do not f
 
 ### Secrets
 
-The Paperless API token is stored separately at `~/.config/paperflow/token` with `0600` permissions. `paperflow init` handles this automatically when you choose API ingestion.
+The Paperless API token is stored separately at `~/.config/paperflow/token` with `0600` permissions. On Windows, its access list allows only you, the system and administrators. `paperflow init` handles this automatically when you choose API ingestion.
 
 To read the token from somewhere else (for example a secrets manager or systemd credential file), set `--paperless-token-file` or `PAPERFLOW_PAPERLESS_TOKEN_FILE`.
 
-paperflow warns on startup if the token file has overly permissive permissions.
+paperflow warns on startup if others can open the token file.
 
 ### Flags
 
@@ -188,6 +206,7 @@ Flags override config values for a single run. They may appear before or after t
 | `--paperless-url` | Paperless-ngx base URL (for API ingestion) |
 | `--paperless-token-file` | Path to file containing Paperless API token |
 | `--config` | Path to config file (default: `$XDG_CONFIG_HOME/paperflow/config.toml`) |
+| `--log-file` | Append the log of `watch` to a file. At a start, a log over 10 MiB is renamed to `<file>.old` |
 | `--no-notify` | Disable notifications for this run |
 | `--dry-run` | Log what would happen without moving or ingesting files |
 | `--version`, `-v` | Print the version and exit |
@@ -228,7 +247,7 @@ Re-running `paperflow init` offers to update the existing config.
 
 ### `paperflow watch`
 
-Starts watching the configured directory. This is the main runtime command. Runs in the foreground, intended to be managed by a service manager (systemd, launchd) or run in a terminal.
+Starts watching the configured directory. This is the main runtime command. Runs in the foreground, intended to be managed by a service manager (systemd, launchd, Task Scheduler) or run in a terminal.
 
 On startup, paperflow sends a desktop notification confirming the watch directory and ingest mode. When using API ingestion, it verifies the Paperless API connection and token before starting the watcher.
 
@@ -238,7 +257,7 @@ If the watch directory is removed, renamed or unmounted, paperflow stops with an
 
 Manages the system service:
 
-- `install` -- generates and installs a systemd user service (Linux) or launchd agent (macOS), then enables and starts it
+- `install` -- generates and installs a systemd user service (Linux), launchd agent (macOS) or scheduled task (Windows), then enables and starts it
 - `uninstall` -- stops and removes the service
 - `status` -- shows current service status
 
@@ -298,7 +317,7 @@ This is configurable via `[ingest_types]` in the config. Files sorted into `misc
 
 ## Notifications
 
-paperflow sends desktop notifications via `notify-send` on Linux and `osascript` on macOS.
+paperflow sends desktop notifications via `notify-send` on Linux, `osascript` on macOS and Windows PowerShell on Windows.
 
 When multiple files arrive within the batch window (default 3 seconds), a single summary notification is sent:
 
@@ -307,7 +326,7 @@ When multiple files arrive within the batch window (default 3 seconds), a single
 
 Ingestion notifications follow the same batching pattern.
 
-If paperflow cannot start because Paperless rejects or does not answer the API check, or because the watch directory is missing, it sends one notification. It does not repeat it when a service manager restarts paperflow, until the problem is fixed or the URL, token or directory changes. The log records every attempt. A hash that identifies the reported problem is kept in `~/.local/state/paperflow/` (or `$XDG_STATE_HOME/paperflow/`).
+If paperflow cannot start because Paperless rejects or does not answer the API check, or because the watch directory is missing, it sends one notification. It does not repeat it when a service manager restarts paperflow, until the problem is fixed or the URL, token or directory changes. The log records every attempt. A hash that identifies the reported problem is kept in `~/.local/state/paperflow/` (or `$XDG_STATE_HOME/paperflow/`, on Windows `%LocalAppData%\paperflow\`).
 
 ## Running as a service
 
@@ -324,9 +343,11 @@ paperflow service status
 paperflow service uninstall
 ```
 
-This generates and installs a systemd user service (Linux) or launchd agent (macOS). Any flags passed alongside `service install` are baked into the service definition (e.g. `paperflow --config /path/to/config.toml service install`). This includes `--dry-run`: the installed service then only logs what it would do. Run `service install` again without the flag to replace the service and start moving files.
+This generates and installs a systemd user service (Linux), launchd agent (macOS) or scheduled task (Windows). Any flags passed alongside `service install` are baked into the service definition (e.g. `paperflow --config /path/to/config.toml service install`). This includes `--dry-run`: the installed service then only logs what it would do. Run `service install` again without the flag to replace the service and start moving files.
 
 If the service cannot be stopped, `service uninstall` reports the error and keeps the service definition.
+
+The scheduled task runs without a window while you are logged on, and starts paperflow again within five minutes after a failure. It logs to `%LocalAppData%\paperflow\paperflow.log` unless you pass `--log-file`.
 
 ### Manual setup
 
@@ -403,6 +424,7 @@ paperflow/
     init_cmd.go          # Interactive setup wizard
     validate_cmd.go      # Config validation command
     service_cmd.go       # Service install/uninstall/status
+    service_windows.go   # Scheduled task for Windows
   internal/
     bucket/
       bucket.go          # File type -> bucket mapping
@@ -421,9 +443,12 @@ paperflow/
       notify.go          # Batched notification logic
       notify_linux.go    # Linux notification (notify-send)
       notify_darwin.go   # macOS notification (osascript)
+      notify_windows.go  # Windows notification (PowerShell)
       notify_other.go    # Unsupported platforms
     organizer/
       organizer.go       # File sorting logic
+    powershell/
+      powershell_windows.go # Runs PowerShell scripts on Windows
     watcher/
       watcher.go         # File system watching (fsnotify)
   docs/adr/              # Architecture decision records

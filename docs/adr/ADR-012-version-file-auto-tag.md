@@ -20,7 +20,7 @@ Adopt the same release workflow as grove:
 4. Releases are only published by the auto-tag step in `ci.yml`; there is no separate tag-triggered release workflow.
 5. Nix flake reads version from `VERSION` instead of `self.shortRev`; branch builds add the source revision ([ADR-015](ADR-015-development-build-identity.md)).
 
-A re-run of the workflow run that created a tag resumes its release if publishing did not finish. It never moves or deletes the tag: `.github/scripts/prepare-release.sh` resumes only when the tag still names the commit being built, no newer version is tagged and no earlier attempt of the run finished the release. Archives are reproducible with the same Go version, and a resumed release raises the AUR `pkgrel`.
+A re-run of the workflow run that created a tag resumes its release if publishing did not finish. It never moves or deletes the tag: `.github/scripts/prepare-release.sh` resumes only when the tag still names the commit being built and no earlier attempt of the run finished the release. It neither tags nor publishes a version that is older than a tagged one, and the workflow releases one version at a time. If several wait, GitHub keeps only the latest and cancels the others, which can be run again. Archives are reproducible with the same Go version, and a resumed release raises the AUR `pkgrel`.
 
 The release process becomes: bump `VERSION` on `dev`, merge `dev` into `main`, done.
 

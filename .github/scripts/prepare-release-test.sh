@@ -21,8 +21,8 @@ export PATH="$tmp/bin:$PATH"
 
 failed=0
 # check NAME TAG ATTEMPT EARLIER_RELEASE WANT
-# TAG is none, light, annotated, old (names the previous commit) or superseded
-# (light, with a newer version tagged as well).
+# TAG is none, light, annotated, old (names the previous commit), superseded
+# (light, with a newer version tagged as well) or newer (only that version).
 # WANT is the value of "publish", or "error" if the script should fail.
 check() {
   local name=$1 tag=$2 attempt=$3 earlier=$4 want=$5 got
@@ -37,7 +37,7 @@ check() {
   [ "$tag" != old ] || git tag v1.2.3
   git commit -q --allow-empty -m two
   [[ "$tag" != light && "$tag" != superseded ]] || git tag v1.2.3
-  [ "$tag" != superseded ] || git tag v1.2.10
+  [[ "$tag" != superseded && "$tag" != newer ]] || git tag v1.2.10
   # These must not count as newer versions.
   git tag v1.2.2
   git tag v1.3.0-rc1
@@ -68,6 +68,8 @@ check() {
 
 check "new version" none 1 none true
 check "new version after an attempt that failed before tagging" none 2 none true
+check "new version older than a tagged one" newer 1 none false
+check "re-run before tagging with a newer version" newer 2 none false
 check "version released from another commit" old 1 none false
 check "re-run with a tag on another commit" old 2 none false
 check "tag exists on the first attempt" light 1 none false
