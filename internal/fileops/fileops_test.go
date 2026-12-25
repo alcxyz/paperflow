@@ -1,7 +1,9 @@
 package fileops
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -276,6 +278,63 @@ func TestCopyPreservesPermissions(t *testing.T) {
 			}
 			if readFile(t, dst) != "synthetic document" {
 				t.Error("copy content differs")
+			}
+		})
+	}
+}
+
+func TestRemoveCopied(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(t *testing.T, src string)
+		want   string // content left at src; empty if src should be gone
+		gone   bool   // removeCopied should report that src is missing
+	}{
+		{"unchanged", func(*testing.T, string) {}, "", false},
+		{"already removed", func(t *testing.T, src string) {
+			if err := os.Remove(src); err != nil {
+				t.Fatal(err)
+			}
+		}, "", true},
+		{"replaced", func(t *testing.T, src string) {
+			other := src + ".new"
+			writeFile(t, other, "another document")
+			if err := os.Rename(other, src); err != nil {
+				t.Fatal(err)
+			}
+		}, "another document", false},
+		{"rewritten", func(t *testing.T, src string) {
+			writeFile(t, src, "longer document")
+		}, "longer document", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "invoice.pdf")
+			writeFile(t, src, "document")
+			copyPath, copied, err := copyUnique(src, filepath.Join(t.TempDir(), "invoice.pdf"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tt.change(t, src)
+			err = removeCopied(src, copied)
+			if (tt.gone && !errors.Is(err, fs.ErrNotExist)) || (!tt.gone && err != nil) {
+				t.Fatalf("removeCopied: %v", err)
+			}
+
+			if content := readFile(t, copyPath); content != "document" {
+				t.Errorf("copy = %q, want document", content)
+			}
+			names := dirNames(t, dir)
+			if tt.want == "" {
+				if len(names) != 0 {
+					t.Errorf("source directory = %v, want empty", names)
+				}
+				return
+			}
+			if len(names) != 1 || readFile(t, src) != tt.want {
+				t.Errorf("source directory = %v, want only invoice.pdf with %q", names, tt.want)
 			}
 		})
 	}
