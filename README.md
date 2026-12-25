@@ -181,7 +181,7 @@ patterns = [
 ]
 ```
 
-Set `paperless_url` to the final address of Paperless-ngx. API requests do not follow redirects, for example from `http` to `https` or to a login page: paperflow reports them as errors, because the login page behind a redirect can look like a successful check or upload.
+Set `paperless_url` to the final address of Paperless-ngx. API requests do not follow redirects (except the one from the API root to its own schema page), for example from `http` to `https` or to a login page: paperflow reports them as errors, because the login page behind a redirect can look like a successful check or upload.
 
 ### Secrets
 
@@ -280,9 +280,12 @@ Prints the version (also available as `--version` or `-v`).
 
 ## Directory ingestion
 
-Directory ingestion preserves source file permissions. The Paperless-ngx
-consume process must have access to those files, for example by running as the
-same user. Configure API ingestion explicitly as the alternative when a shared
+Directory ingestion preserves source file permissions, except on Windows, where
+the copy gets the access list of the consume directory: anyone who can read that
+directory can read the copy. The same applies to files sorted to another drive.
+
+The Paperless-ngx consume process must have access to those files, for example
+by running as the same user. Configure API ingestion explicitly as the alternative when a shared
 filesystem with compatible access is unavailable; directory ingestion does not
 switch to the API automatically.
 
