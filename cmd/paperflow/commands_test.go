@@ -305,6 +305,15 @@ func TestLaunchdInstallAndUninstall(t *testing.T) {
 	}
 }
 
+func TestLaunchdInstallReportsFailedLoad(t *testing.T) {
+	isolate(t)
+	// The load of a disabled service reports the problem but exits with 0.
+	fakeCommand(t, "launchctl", `test "$1" != list || exit 113; echo synthetic failure`)
+	if err := installLaunchd("/opt/paperflow", nil); err == nil || !strings.Contains(err.Error(), "did not load") {
+		t.Errorf("install = %v, want an error", err)
+	}
+}
+
 func TestLaunchdStopFailureKeepsDefinition(t *testing.T) {
 	old := launchdStopTimeout
 	launchdStopTimeout = 0

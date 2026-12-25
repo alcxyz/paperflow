@@ -305,6 +305,14 @@ func installLaunchd(exePath string, extraFlags []string) error {
 	if err := runCommand("launchctl", "load", plistPath); err != nil {
 		return err
 	}
+	// "launchctl load" can fail and still exit with 0.
+	loaded, err := launchdLoaded()
+	if err != nil {
+		return err
+	}
+	if !loaded {
+		return fmt.Errorf("launchd did not load %s. If the service is disabled, run: launchctl enable gui/%d/%s", plistPath, os.Getuid(), launchdLabel)
+	}
 
 	fmt.Println("Service installed and started.")
 	fmt.Println("  launchctl list com.alcxyz.paperflow")
