@@ -291,26 +291,26 @@ func TestCopyPreservesPermissions(t *testing.T) {
 	}
 }
 
-// The source can change between copying it and removing it.
-func TestRemoveSame(t *testing.T) {
+// The original can change between copying it and removing it.
+func TestRemoveOriginal(t *testing.T) {
 	tests := []struct {
-		name    string
-		change  func(t *testing.T, src string)
-		wantErr error
-		left    string // content left at src; empty if src should be gone
+		name   string
+		change func(t *testing.T, src string)
+		want   string // part of the error
+		left   string // content left at src; empty if src should be gone
 	}{
-		{"unchanged", func(*testing.T, string) {}, nil, ""},
+		{"unchanged", func(*testing.T, string) {}, "", ""},
 		{"already removed", func(t *testing.T, src string) {
 			if err := os.Remove(src); err != nil {
 				t.Fatal(err)
 			}
-		}, fs.ErrNotExist, ""},
+		}, "the original stays", ""},
 		{"replaced", func(t *testing.T, src string) {
 			replaceKeepingTime(t, src, "DOCUMENT")
-		}, errChanged, "DOCUMENT"},
+		}, ErrChanged.Error(), "DOCUMENT"},
 		{"rewritten", func(t *testing.T, src string) {
 			writeFile(t, src, "longer document")
-		}, errChanged, "longer document"},
+		}, ErrChanged.Error(), "longer document"},
 		{"rewritten with the same size and time", func(t *testing.T, src string) {
 			info, err := os.Stat(src)
 			if err != nil {
@@ -320,7 +320,7 @@ func TestRemoveSame(t *testing.T) {
 			if err := os.Chtimes(src, info.ModTime(), info.ModTime()); err != nil {
 				t.Fatal(err)
 			}
-		}, errChanged, "DOCUMENT"},
+		}, ErrChanged.Error(), "DOCUMENT"},
 		{"replaced by a directory", func(t *testing.T, src string) {
 			if err := os.Rename(src, src+".old"); err != nil {
 				t.Fatal(err)
@@ -328,7 +328,7 @@ func TestRemoveSame(t *testing.T) {
 			if err := os.Mkdir(src, 0755); err != nil {
 				t.Fatal(err)
 			}
-		}, errChanged, ""},
+		}, ErrChanged.Error(), ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -339,7 +339,7 @@ func TestRemoveSame(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			copied, err := copyToTemp(in, sorted)
+			copied, sum, err := copyToTemp(in, sorted)
 			_ = in.Close()
 			if err != nil {
 				t.Fatal(err)
@@ -347,8 +347,12 @@ func TestRemoveSame(t *testing.T) {
 			defer func() { _ = copied.Close() }()
 
 			tt.change(t, src)
-			if err := removeSame(src, copied); !errors.Is(err, tt.wantErr) {
-				t.Fatalf("removeSame = %v, want %v", err, tt.wantErr)
+			err = removeOriginal(src, sum)
+			if (err == nil) != (tt.want == "") || (err != nil && !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("removeOriginal = %v, want %q", err, tt.want)
+			}
+			if gone := tt.name == "already removed"; errors.Is(err, fs.ErrNotExist) != gone {
+				t.Errorf("errors.Is(%v, fs.ErrNotExist) = %v, want %v", err, !gone, gone)
 			}
 			if left := fileContent(src); left != tt.left {
 				t.Errorf("file at the source = %q, want %q", left, tt.left)
@@ -399,10 +403,10 @@ func TestMoveOpen(t *testing.T) {
 		{"replaced with the same size and time", func(t *testing.T, src string) {
 			replaceKeepingTime(t, src, "DOCUMENT")
 		}, ErrMoved, "", "DOCUMENT"},
-		// Also what a file system that changes identities on a rename looks like.
+		// The opened file can still be changed under its other name.
 		{"replaced with the same content", func(t *testing.T, src string) {
 			replaceKeepingTime(t, src, "document")
-		}, nil, "document", ""},
+		}, ErrMoved, "", "document"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -495,33 +499,41 @@ func TestMoveCopy(t *testing.T) {
 	}
 }
 
-// A file that is no longer the one that was copied is not moved at all: the
-// copy is taken back, and the newer file is left to be moved instead.
-func TestMoveCopyTakesBackAStaleCopy(t *testing.T) {
-	dir, sorted := t.TempDir(), t.TempDir()
-	src := filepath.Join(dir, "scan.pdf")
-	writeFile(t, src, "document")
-	in, err := Open(src)
+// A copy of a file that changes meanwhile can be a mix of versions, so it is not
+// used. The change causes an event of its own.
+func TestCheckUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeFile(t, path, "document")
+	before, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = in.Close() }()
-	replaceKeepingTime(t, src, "DOCUMENT")
-
-	if _, _, err := moveCopy(in, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, errChanged) {
-		t.Errorf("moveCopy = %v, want %v", err, errChanged)
+	if err := checkUnchanged(path, before); err != nil {
+		t.Errorf("unchanged file: %v", err)
 	}
-	if got := fileContent(src); got != "DOCUMENT" {
-		t.Errorf("file at the source = %q, want the newer one", got)
+	writeFile(t, path, "longer document")
+	if err := checkUnchanged(path, before); !errors.Is(err, ErrChanged) {
+		t.Errorf("changed file: %v, want %v", err, ErrChanged)
 	}
-	if names := dirNames(t, sorted); len(names) != 0 {
-		t.Errorf("destination directory = %v, want empty", names)
+	if runtime.GOOS != "windows" {
+		// A program can restore the size and modification time of a file.
+		time.Sleep(50 * time.Millisecond) // file times have a coarse clock
+		writeFile(t, path, "DOCUMENT")
+		if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkUnchanged(path, before); !errors.Is(err, ErrChanged) {
+			t.Errorf("changed file with the same size and time: %v, want %v", err, ErrChanged)
+		}
+	}
+	if err := checkUnchanged(filepath.Join(dir, "missing.pdf"), before); !errors.Is(err, ErrMoved) {
+		t.Errorf("missing file: %v, want %v", err, ErrMoved)
 	}
 }
 
-// When the original cannot be removed, the copy is the only file with a visible
-// name. It has to stay.
-func TestMoveCopyKeepsTheCopyWhenTheSourceStays(t *testing.T) {
+// The copy stays when the original cannot be removed.
+func TestMoveCopyKeepsTheCopy(t *testing.T) {
 	removeFile = func(string) error { return errors.New("synthetic failure") }
 	t.Cleanup(func() { removeFile = os.Remove })
 	dir, sorted := t.TempDir(), t.TempDir()
@@ -538,52 +550,36 @@ func TestMoveCopyKeepsTheCopyWhenTheSourceStays(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = moved.Close() }()
-	if readFile(t, path) != "document" {
-		t.Error("the copy is not the document")
+	data, err := io.ReadAll(moved)
+	if err != nil || string(data) != "document" || readFile(t, path) != "document" {
+		t.Errorf("returned file = %q, %v; want the copy", data, err)
 	}
 	if names := dirNames(t, dir); len(names) != 1 || readFile(t, filepath.Join(dir, names[0])) != "document" {
-		t.Errorf("source directory = %v, want the document under a hidden name", names)
+		t.Errorf("source directory = %v, want the original under a hidden name", names)
 	}
 }
 
-func TestRemoveSameReportsAFileItCannotPutBack(t *testing.T) {
-	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
-		t.Skip("directory permissions are not enforced")
-	}
-	dir := t.TempDir()
-	path, other := filepath.Join(dir, "scan.pdf"), filepath.Join(t.TempDir(), "copy.pdf")
-	writeFile(t, path, "newer document")
-	writeFile(t, other, "document")
-	want, err := Open(other)
+// A program that works on newly sorted files must not make the original look
+// changed: it would be moved again, without end.
+func TestRemoveOriginalIgnoresChangesToTheCopy(t *testing.T) {
+	src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = want.Close() }()
-
-	// Holding the lock stops removeSame before it puts the file back.
-	placeMu.Lock()
-	done := make(chan error, 1)
-	go func() { done <- removeSame(path, want) }()
-	for deadline := time.Now().Add(5 * time.Second); fileExists(path); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Error("the file was not claimed")
-			break
-		}
-	}
-	err = os.Chmod(dir, 0500)
-	placeMu.Unlock()
+	copied, sum, err := copyToTemp(in, sorted)
+	_ = in.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = <-done
-	if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
-		t.Fatal(chmodErr)
+	defer func() { _ = copied.Close() }()
+	writeFile(t, copied.Name(), "document with metadata")
+	if err := removeOriginal(src, sum); err != nil || fileExists(src) {
+		t.Errorf("removeOriginal = %v, want the original removed", err)
 	}
-	if !errors.Is(err, errKept) {
-		t.Errorf("removeSame = %v, want %v", err, errKept)
-	}
-	if names := dirNames(t, dir); len(names) != 1 || readFile(t, filepath.Join(dir, names[0])) != "newer document" {
-		t.Errorf("directory = %v, want the file under a hidden name", names)
+	if readFile(t, copied.Name()) != "document with metadata" {
+		t.Error("the change to the copy is gone")
 	}
 }
 
@@ -636,6 +632,12 @@ func TestCheckFile(t *testing.T) {
 	writeFile(t, other, "another document")
 	if err := checkFile(other, in, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("another file: %v", err)
+	}
+	// What a file system that changes identities on a rename looks like.
+	same := filepath.Join(dir, "same.pdf")
+	writeFile(t, same, "document")
+	if err := checkFile(same, in, want); err != nil {
+		t.Errorf("a file with the same content: %v", err)
 	}
 	if err := checkFile(filepath.Join(dir, "missing.pdf"), in, want); !errors.Is(err, ErrMoved) || !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("no file: %v", err)
