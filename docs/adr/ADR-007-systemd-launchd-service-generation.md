@@ -2,6 +2,8 @@
 
 **Status:** Accepted
 **Date:** 2026-04-21
+**Updated:** 2026-12-25 (dry-run, reinstalling and stop failures, per [#21](https://github.com/alcxyz/paperflow/issues/21))
+**History:** [replaced text](archive/ADR-007-systemd-launchd-service-generation-history.md)
 **Applies to:** `cmd/paperflow/service_cmd.go`
 
 ## Context
@@ -10,7 +12,7 @@ Paperflow runs as a long-lived background process. Users need a way to start it 
 
 ## Decision
 
-The `paperflow service install` command generates and installs a platform-appropriate service definition (systemd user unit on Linux, launchd plist on macOS). CLI flags passed to the install command are embedded in the generated service definition, so the service runs with the same configuration the user tested interactively. The service runs as a user-level unit (not system-level), requiring no elevated privileges.
+The `paperflow service install` command generates and installs a platform-appropriate service definition (systemd user unit on Linux, launchd plist on macOS). CLI flags passed to the install command are embedded in the generated service definition, so the service runs with the same configuration the user tested interactively, `--dry-run` included. The service runs as a user-level unit (not system-level), requiring no elevated privileges.
 
 ## Alternatives Considered
 
@@ -22,5 +24,6 @@ The `paperflow service install` command generates and installs a platform-approp
 
 - Installation is a single command with no manual file editing.
 - User-level services mean no `sudo` or root access is needed.
-- Changes to the service (e.g., different flags) require `service uninstall` then `service install` with new flags. There is no in-place update command.
+- Running `service install` again replaces the definition and restarts the service with the new flags. There is no separate update command.
 - The generated service definitions are minimal and opinionated (e.g., `Restart=on-failure` for systemd). Users who need custom service behavior can use the generated file as a starting point.
+- A service that cannot be stopped keeps its definition: `service uninstall`, and replacing a loaded launchd agent, report the error instead of leaving a running service without a file to manage it with.

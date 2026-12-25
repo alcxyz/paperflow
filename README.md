@@ -317,7 +317,9 @@ paperflow service status
 paperflow service uninstall
 ```
 
-This generates and installs a systemd user service (Linux) or launchd agent (macOS). Any flags passed alongside `service install` are baked into the service definition (e.g. `paperflow --config /path/to/config.toml service install`).
+This generates and installs a systemd user service (Linux) or launchd agent (macOS). Any flags passed alongside `service install` are baked into the service definition (e.g. `paperflow --config /path/to/config.toml service install`). This includes `--dry-run`: the installed service then only logs what it would do. Run `service install` again without the flag to replace the service and start moving files.
+
+If the service cannot be stopped, `service uninstall` reports the error and keeps the service definition.
 
 ### Manual setup
 

@@ -8,5 +8,6 @@ archived number.
 | ADR | Title | Status |
 |---|---|---|
 | [ADR-002 history](ADR-002-token-file-separation-history.md) | Separate token file with strict permissions | History of [ADR-002](../ADR-002-token-file-separation.md) |
+| [ADR-007 history](ADR-007-systemd-launchd-service-generation-history.md) | Generated systemd/launchd service definitions | History of [ADR-007](../ADR-007-systemd-launchd-service-generation.md) |
 | [ADR-011](ADR-011-git-derived-version.md) | Version derived from git, no manual bumping | Superseded by [ADR-012](../ADR-012-version-file-auto-tag.md) |
 | [ADR-012 history](ADR-012-version-file-auto-tag-history.md) | VERSION file with CI auto-tagging | History of [ADR-012](../ADR-012-version-file-auto-tag.md) |
