@@ -245,6 +245,76 @@ func TestCopyFailsOnUnsearchableDir(t *testing.T) {
 	}
 }
 
+// Another program can create a file at the chosen name right before the rename.
+func TestMoveKeepsLateArrival(t *testing.T) {
+	moves := map[string]func(src, dst string) (string, error){
+		"rename": Move,
+		"copy": func(src, dst string) (string, error) {
+			in, err := Open(src)
+			if err != nil {
+				return "", err
+			}
+			defer func() { _ = in.Close() }()
+			path, moved, err := moveCopy(in, dst)
+			if err == nil {
+				_ = moved.Close()
+			}
+			return path, err
+		},
+	}
+	for name, move := range moves {
+		t.Run(name, func(t *testing.T) {
+			if name == "copy" {
+				skipOnOverlay(t)
+			}
+			src, dst := filepath.Join(t.TempDir(), "scan.pdf"), filepath.Join(t.TempDir(), "scan.pdf")
+			writeFile(t, src, "document")
+			arrived := false
+			atStep = func(at string) {
+				if at == "placing" && !arrived {
+					arrived = true
+					writeFile(t, dst, "from another program")
+				}
+			}
+			t.Cleanup(func() { atStep = func(string) {} })
+			path, err := move(src, dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path == dst || readFile(t, path) != "document" || readFile(t, dst) != "from another program" {
+				t.Errorf("moved to %s with %q, and %s = %q; want both files", path, readFile(t, path), dst, readFile(t, dst))
+			}
+			if fileExists(src) {
+				t.Error("source still present")
+			}
+		})
+	}
+}
+
+func TestRenameNew(t *testing.T) {
+	for name, rename := range map[string]func(src, dst string) error{"renameNew": renameNew, "renameChecked": renameChecked} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+			writeFile(t, src, "a")
+			writeFile(t, dst, "b")
+			if err := rename(src, dst); !errors.Is(err, fs.ErrExist) {
+				t.Errorf("rename to an existing file = %v, want %v", err, fs.ErrExist)
+			}
+			if readFile(t, src) != "a" || readFile(t, dst) != "b" {
+				t.Error("a file was changed")
+			}
+			free := filepath.Join(dir, "c")
+			if err := rename(src, free); err != nil || readFile(t, free) != "a" || fileExists(src) {
+				t.Errorf("rename to a free name = %v", err)
+			}
+			if err := rename(src, free+"2"); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("rename of a missing file = %v, want %v", err, fs.ErrNotExist)
+			}
+		})
+	}
+}
+
 func TestCandidate(t *testing.T) {
 	tests := []struct {
 		n    int

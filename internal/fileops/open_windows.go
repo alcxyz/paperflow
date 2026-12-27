@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -25,7 +27,7 @@ func openShared(path string) (*os.File, error) {
 }
 
 func open(path string, share uint32) (*os.File, error) {
-	name, err := syscall.UTF16PtrFromString(path)
+	name, err := syscall.UTF16PtrFromString(longPath(path))
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -34,6 +36,20 @@ func open(path string, share uint32) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+// longPath returns path in a form that can be longer than 260 characters. The os
+// package does the same for its functions on versions of Windows that need it.
+func longPath(path string) string {
+	const maxShort = 248 // for directories, the lowest limit
+	if len(path) < maxShort || !filepath.IsAbs(path) || strings.HasPrefix(path, `\\?\`) {
+		return path
+	}
+	path = filepath.Clean(path)
+	if share, ok := strings.CutPrefix(path, `\\`); ok {
+		return `\\?\UNC\` + share
+	}
+	return `\\?\` + path
 }
 
 // inUse reports whether err means that another program has the file open.

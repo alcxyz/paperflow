@@ -1,8 +1,8 @@
 // Package fileops provides the file moves and copies shared by the organizer
 // and ingesters. When a destination name is taken, a variant with a timestamp
-// suffix is used instead. Placements made by this process are serialized, so
-// they never replace each other; only a file another process creates at the
-// chosen name in the instant before the rename could be replaced.
+// suffix is used instead. An existing file is never replaced, except on file
+// systems without a rename that refuses to: there, a file that another process
+// creates at the chosen name in the instant before the rename could be.
 package fileops
 
 import (
@@ -30,7 +30,7 @@ var (
 	tempSeq atomic.Uint64
 
 	removeFile = os.Remove       // replaced in tests
-	atStep     = func(string) {} // called between the steps of moveCopy, replaced in tests
+	atStep     = func(string) {} // called between the steps of a move, replaced in tests
 )
 
 // Move moves src to dst, or to a free variant of dst if that name is taken,
@@ -362,12 +362,9 @@ func sumOf(file *os.File) (sum [sha256.Size]byte, err error) {
 func claim(path string) (string, error) {
 	for range maxAttempts {
 		claimed := filepath.Join(filepath.Dir(path), hiddenName())
-		if _, err := os.Lstat(claimed); err == nil {
+		if err := renameNew(path, claimed); errors.Is(err, fs.ErrExist) {
 			continue
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
-		if err := os.Rename(path, claimed); inUse(err) {
+		} else if inUse(err) {
 			return "", fmt.Errorf("%w: %w", ErrInUse, err)
 		} else if err != nil {
 			return "", err
@@ -468,22 +465,36 @@ func placeFile(src, dst string, check func() error) (string, error) {
 	ts := time.Now().Unix()
 	for n := range maxAttempts {
 		path := candidate(dst, ts, n)
-		_, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			if err := check(); err != nil {
-				return "", err
-			}
-			err := os.Rename(src, path)
-			if inUse(err) {
-				return "", fmt.Errorf("%w: %w", ErrInUse, err)
-			}
-			return path, err
-		}
-		if err != nil {
+		if _, err := os.Lstat(path); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
+		if err := check(); err != nil {
+			return "", err
+		}
+		atStep("placing")
+		err := renameNew(src, path)
+		if errors.Is(err, fs.ErrExist) {
+			continue // created meanwhile
+		}
+		if inUse(err) {
+			return "", fmt.Errorf("%w: %w", ErrInUse, err)
+		}
+		return path, err
 	}
 	return "", fmt.Errorf("%w for %s after %d attempts", errNoFreeName, dst, maxAttempts)
+}
+
+// renameChecked is renameNew where the system has no such rename. A file that is
+// created at dst between the two calls is replaced.
+func renameChecked(src, dst string) error {
+	if _, err := os.Lstat(dst); err == nil {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: fs.ErrExist}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 // candidate returns the nth name to try for path: path itself, then
