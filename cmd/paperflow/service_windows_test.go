@@ -61,7 +61,7 @@ func TestScheduledTask(t *testing.T) {
 		if err := os.MkdirAll(watchDir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		return []string{"--config", filepath.Join(dir, "none.toml"), "--watch", watchDir, "--settle-delay", "0s", "--no-notify", "--log-file", watchDir + ".log"}
+		return []string{"--config", filepath.Join(dir, "none.toml"), "--watch", watchDir, "--settle-delay", "0s", "--no-notify", "--ingest", "none", "--log-file", watchDir + ".log"}
 	}
 	waitForLog := func(inbox, text string) {
 		t.Helper()

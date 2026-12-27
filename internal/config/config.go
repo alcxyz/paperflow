@@ -29,7 +29,11 @@ type Config struct {
 	Ingest      string `toml:"ingest"`
 	IngestDir   string `toml:"ingest_dir"`
 
-	PaperlessURL       string `toml:"paperless_url"`
+	PaperlessURL string `toml:"paperless_url"`
+	// TokenNeedsServer is set by init. A token for the URL in the config is then
+	// only used if its file names that server.
+	TokenNeedsServer bool `toml:"paperless_token_needs_server"`
+
 	IngestArchiveDir   string `toml:"ingest_archive_dir"`
 	IngestArchiveAfter string `toml:"ingest_archive_after"`
 
@@ -45,8 +49,11 @@ type Config struct {
 	// environment or flag only, keeping config.toml free of secret wiring.
 	TokenFile string `toml:"-"`
 
-	// Token is loaded from TokenFile, not from config.toml.
+	// Token is loaded from TokenFile, not from config.toml. It is empty if it
+	// is refused, see tokenRefused.
 	Token string `toml:"-"`
+
+	tokenRefused string // why the token is not sent to PaperlessURL
 }
 
 // NotificationsConfig holds notification settings.
@@ -165,8 +172,14 @@ func LoadConfig(path string, o Overrides) (*Config, error) {
 	if err := cfg.loadFile(ExpandTilde(path)); err != nil {
 		return nil, err
 	}
+	fileURL := cfg.PaperlessURL
+	cfg.PaperlessURL = ""
 	applyEnvOverrides(cfg)
 	o.apply(cfg)
+	urlFromFile := cfg.PaperlessURL == ""
+	if urlFromFile {
+		cfg.PaperlessURL = fileURL
+	}
 
 	cfg.WatchDir = AbsPath(cfg.WatchDir)
 	cfg.IngestDir = AbsPath(cfg.IngestDir)
@@ -174,11 +187,16 @@ func LoadConfig(path string, o Overrides) (*Config, error) {
 	cfg.TokenFile = AbsPath(cfg.TokenFile)
 
 	if cfg.Ingest == IngestAPI {
-		token, err := LoadToken(cfg.TokenFile)
+		token, server, err := LoadToken(cfg.TokenFile)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("loading token: %w", err)
 		}
 		cfg.Token = token
+		if server != "" && !sameServer(server, cfg.PaperlessURL) {
+			cfg.Token, cfg.tokenRefused = "", "was entered for another server"
+		} else if server == "" && token != "" && urlFromFile && cfg.TokenNeedsServer {
+			cfg.Token, cfg.tokenRefused = "", "has no second line \"server: <URL>\" that says which server it is for"
+		}
 	}
 
 	return cfg, nil
@@ -207,17 +225,46 @@ func (c *Config) loadFile(path string) error {
 	return nil
 }
 
-// LoadToken reads the API token from path and warns about loose permissions.
-func LoadToken(path string) (string, error) {
+// TokenFileContent returns the content of a token file for a token that was
+// entered for the server at paperlessURL.
+func TokenFileContent(paperlessURL, token string) string {
+	return token + "\n" + tokenServerPrefix + paperlessURL + "\n"
+}
+
+const tokenServerPrefix = "server: "
+
+// LoadToken reads the API token from path and warns about loose permissions. The
+// server is the URL the token was entered for, or empty if the file holds only a
+// token.
+func LoadToken(path string) (token, server string, err error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if _, err := CheckTokenAccess(path); err != nil {
 		log.Printf("warning: %v", err)
 	}
 
-	return strings.TrimSpace(string(data)), nil
+	// The errors must not contain anything from the file.
+	token, rest, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+	token, rest = strings.TrimSpace(token), strings.TrimSpace(rest)
+	if strings.HasPrefix(token, strings.TrimSpace(tokenServerPrefix)) {
+		return "", "", fmt.Errorf("%s has no token before the line \"%s<URL>\"", path, tokenServerPrefix)
+	}
+	if rest == "" {
+		return token, "", nil
+	}
+	server, ok := strings.CutPrefix(rest, tokenServerPrefix)
+	if !ok || strings.Contains(server, "\n") {
+		return "", "", fmt.Errorf("%s has more than a token and a line \"%s<URL>\"", path, tokenServerPrefix)
+	}
+	return token, strings.TrimSpace(server), nil
+}
+
+// sameServer reports whether two URLs name the same server, which only a
+// trailing slash does not change.
+func sameServer(a, b string) bool {
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
 }
 
 // applyEnvOverrides applies PAPERFLOW_ environment variable overrides to config.
@@ -293,7 +340,13 @@ func (c *Config) Check() error {
 		if u, err := url.Parse(c.PaperlessURL); err != nil || u.Scheme == "" || u.Host == "" {
 			errs = append(errs, fmt.Errorf("paperless_url: must be an absolute URL for API ingestion (got %q)", c.PaperlessURL))
 		}
-		if c.Token == "" {
+		if c.tokenRefused != "" {
+			enter := "Run 'paperflow init' to enter the token of that server"
+			if c.TokenFile != DefaultTokenPath() {
+				enter = "Put the token of that server in the file"
+			}
+			errs = append(errs, fmt.Errorf("token: the token in %s %s, so it is not sent to paperless_url. %s, or, only if you are sure that this token belongs to it, set the line \"server: <URL>\" to paperless_url", c.TokenFile, c.tokenRefused, enter))
+		} else if c.Token == "" {
 			errs = append(errs, fmt.Errorf("token: no Paperless API token found in %s", c.TokenFile))
 		}
 	default:

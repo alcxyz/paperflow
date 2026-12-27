@@ -191,6 +191,10 @@ To read the token from somewhere else (for example a secrets manager or systemd 
 
 paperflow warns on startup if others can open the token file.
 
+The token file has the token on its first line. `paperflow init` adds a second line, `server: <URL>`, with the URL you entered the token for. paperflow never sends that token to another server, for example when setting up a new server was interrupted or a service uses another URL. After you change the URL, run `paperflow init` again to enter both.
+
+A file with only a token, such as one from a secrets manager, works with a config written by hand or by an earlier version: paperflow sends the token to whatever `paperless_url` says, so replace the token whenever you change the URL. A config from `paperflow init` has `paperless_token_needs_server = true`. With it, the file needs the `server:` line too. Add the line, or remove the setting if you keep the two together yourself. The setting does not apply to a URL from a flag or an environment variable.
+
 ### Flags
 
 Flags override config values for a single run. They may appear before or after the command, and accept both `--flag value` and `--flag=value`:
@@ -240,8 +244,8 @@ Interactive setup wizard:
 2. Asks for the ingestion method (directory, api, or none)
 3. If directory: asks for the ingest directory path
 4. If api: asks for Paperless URL and API token
-5. Writes config to `~/.config/paperflow/config.toml`
-6. Stores token (if applicable) at `~/.config/paperflow/token` with `0600` permissions
+5. Stores token (if applicable) at `~/.config/paperflow/token` with `0600` permissions
+6. Writes config to `~/.config/paperflow/config.toml`
 
 Re-running `paperflow init` offers to update the existing config.
 

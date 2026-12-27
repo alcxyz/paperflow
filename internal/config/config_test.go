@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -218,12 +219,23 @@ func TestLoadToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	token, err := LoadToken(tokenPath)
+	token, server, err := LoadToken(tokenPath)
 	if err != nil {
 		t.Fatalf("LoadToken: %v", err)
 	}
-	if token != "test-token" {
-		t.Errorf("token = %q, want test-token", token)
+	if token != "test-token" || server != "" {
+		t.Errorf("another token, or server %q; want test-token for none", server)
+	}
+
+	if err := os.WriteFile(tokenPath, []byte(TokenFileContent("https://a.example.com", "test-token")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	token, server, err = LoadToken(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadToken: %v", err)
+	}
+	if token != "test-token" || server != "https://a.example.com" {
+		t.Errorf("another token, or server %q; want test-token for https://a.example.com", server)
 	}
 }
 
@@ -242,7 +254,7 @@ func TestLoadTokenLogsLooseAccess(t *testing.T) {
 	var logged strings.Builder
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
-	if _, err := LoadToken(tokenPath); err != nil {
+	if _, _, err := LoadToken(tokenPath); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(logged.String(), "warning: token file") {
@@ -362,7 +374,7 @@ func TestLoadConfigLoadsTokenWhenAPISelectedByOverride(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.Token != "flag-token" {
-		t.Errorf("Token = %q, want flag-token", cfg.Token)
+		t.Error("another token than flag-token")
 	}
 }
 
@@ -379,7 +391,69 @@ func TestLoadConfigTokenFileFromEnv(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.Token != "env-token" {
-		t.Errorf("Token = %q, want env-token", cfg.Token)
+		t.Error("another token than env-token")
+	}
+}
+
+func TestLoadConfigTokenServer(t *testing.T) {
+	const url, other = "https://paperless.example.com", "https://user:secret@other.example.com"
+	tests := []struct {
+		name, content string
+		needsServer   bool
+		flagURL       string
+		want          string
+	}{
+		{"matching", TokenFileContent(url, "synthetic"), true, "", "synthetic"},
+		{"trailing slash", TokenFileContent(url+"/", "synthetic"), true, "", "synthetic"},
+		{"Windows line ends", "synthetic\r\nserver: " + url + "\r\n", true, "", "synthetic"},
+		{"other server", TokenFileContent(other, "synthetic"), false, "", ""},
+		{"other server in a flag", TokenFileContent(url, "synthetic"), true, "https://other.example.com", ""},
+		// The user manages the file and the config, or an earlier version wrote them.
+		{"only a token", "synthetic\n", false, "", "synthetic"},
+		{"only a token, config from init", "synthetic\n", true, "", ""},
+		// Then the service has both.
+		{"only a token, URL in a flag", "synthetic\n", true, "https://other.example.com", "synthetic"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath, tokenPath := filepath.Join(dir, "config.toml"), filepath.Join(dir, "token")
+			content := fmt.Sprintf("ingest = \"api\"\npaperless_token_needs_server = %t\npaperless_url = %q\n", tt.needsServer, url)
+			if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(tokenPath, []byte(tt.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(configPath, Overrides{TokenFile: tokenPath, PaperlessURL: tt.flagURL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cfg.Check()
+			if cfg.Token != tt.want || (err == nil) != (tt.want != "") {
+				t.Errorf("another token, or Check = %v; want token %q", err, tt.want)
+			}
+			if err != nil && (strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "synthetic")) {
+				t.Errorf("Check = %v, contains a secret", err)
+			}
+		})
+	}
+}
+
+// Errors are logged, so they must not contain what is in the file.
+func TestLoadTokenRejectsOtherContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	for _, content := range []string{"synthetic\nother", "synthetic\nserver: https://a.example.com\nother", "synthetic\n\nother\n",
+		"\nserver: https://user:synthetic@a.example.com\n", "server: https://user:synthetic@a.example.com", "server:\n"} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		token, _, err := LoadToken(path)
+		if err == nil || token != "" {
+			t.Errorf("LoadToken of %q = %q, %v; want an error", content, token, err)
+		} else if strings.Contains(err.Error(), "synthetic") || strings.Contains(err.Error(), "other") {
+			t.Errorf("LoadToken of %q = %v, contains a secret", content, err)
+		}
 	}
 }
 
@@ -391,7 +465,7 @@ func TestLoadConfigMissingTokenIsNotAnError(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.Token != "" {
-		t.Errorf("Token = %q, want empty", cfg.Token)
+		t.Error("there is a token, want none")
 	}
 	if err := cfg.Check(); err == nil {
 		t.Error("Check should report the missing token")

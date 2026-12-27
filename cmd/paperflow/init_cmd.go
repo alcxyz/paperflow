@@ -113,6 +113,10 @@ func runInit(opts *options) error {
 		}
 	}
 	if ingest == config.IngestAPI {
+		// Before the URL, so that a config that was only partly written never has
+		// the URL without it.
+		fmt.Fprintf(&b, "# Use only a token whose file says that it is for this server.\n")
+		fmt.Fprintf(&b, "paperless_token_needs_server = true\n")
 		fmt.Fprintf(&b, "paperless_url = %q\n", paperlessURL)
 		fmt.Fprintf(&b, "# Token stored separately in %s\n", config.DefaultTokenPath())
 	}
@@ -139,23 +143,24 @@ func runInit(opts *options) error {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
 
-	// Write config file.
-	if err := os.WriteFile(configPath, []byte(b.String()), 0644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
-	}
-	fmt.Printf("Config written to %s\n", configPath)
-
-	// Write token file if API mode.
+	// Write the token file first. It is replaced in one step and names its server,
+	// so whatever happens to the config, the token is not sent to another one.
 	if token != "" {
 		tokenPath := config.DefaultTokenPath()
 		if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
 			return fmt.Errorf("creating token directory: %w", err)
 		}
-		if err := writeTokenFile(tokenPath, token); err != nil {
-			return fmt.Errorf("writing token: %w", err)
+		if err := writeTokenFile(tokenPath, config.TokenFileContent(paperlessURL, token)); err != nil {
+			return fmt.Errorf("writing token, the config was not changed: %w", err)
 		}
 		fmt.Printf("Token written to %s\n", tokenPath)
 	}
+
+	// Write config file.
+	if err := os.WriteFile(configPath, []byte(b.String()), 0644); err != nil {
+		return fmt.Errorf("writing config: %w", err)
+	}
+	fmt.Printf("Config written to %s\n", configPath)
 
 	fmt.Println("\nSetup complete. Run 'paperflow watch' to start.")
 	return nil
@@ -172,7 +177,7 @@ func tomlList(values []string) string {
 
 // writeTokenFile replaces a regular, current-user-owned destination with a
 // complete owner-only file. Renaming leaves any other hard links unchanged.
-func writeTokenFile(path, token string) error {
+func writeTokenFile(path, content string) error {
 	info, err := os.Lstat(path)
 	if err == nil {
 		if !info.Mode().IsRegular() {
@@ -201,7 +206,7 @@ func writeTokenFile(path, token string) error {
 		err = fmt.Errorf("%s cannot protect the token, keep it elsewhere and set --paperless-token-file: %w", filepath.Dir(path), err)
 	}
 	if err == nil {
-		_, err = tmp.WriteString(token + "\n")
+		_, err = tmp.WriteString(content)
 	}
 	if err == nil {
 		err = tmp.Sync()
