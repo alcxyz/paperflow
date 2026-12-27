@@ -280,9 +280,11 @@ Prints the version (also available as `--version` or `-v`).
 
 ## Directory ingestion
 
-Directory ingestion preserves source file permissions, except on Windows, where
-the copy gets the access list of the consume directory: anyone who can read that
-directory can read the copy. The same applies to files sorted to another drive.
+Directory ingestion copies the permission bits of the source file. On Windows, only
+the read-only attribute is copied. Who can read the copy also depends on the consume
+directory and its file system, for example through inherited access rights, its
+group or the user mapping of a network share, and can include people who cannot read
+the source file. The same applies to files sorted to another file system or drive.
 
 The Paperless-ngx consume process must have access to those files, for example
 by running as the same user. Configure API ingestion explicitly as the alternative when a shared
