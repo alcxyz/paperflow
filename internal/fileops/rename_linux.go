@@ -8,9 +8,9 @@ import (
 )
 
 // renameNew renames src to dst. The error is fs.ErrExist if dst exists.
-func renameNew(src, dst string) error {
+func renameNew(src, dst entry) error {
 	for {
-		err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
+		err := unix.Renameat2(int(src.dir.self.Fd()), src.name, int(dst.dir.self.Fd()), dst.name, unix.RENAME_NOREPLACE)
 		switch {
 		case err == nil:
 			return nil
@@ -20,6 +20,6 @@ func renameNew(src, dst string) error {
 			// Not supported, for example on NFS.
 			return renameChecked(src, dst)
 		}
-		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+		return &os.LinkError{Op: "rename", Old: src.path(), New: dst.path(), Err: err}
 	}
 }

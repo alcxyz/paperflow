@@ -24,13 +24,19 @@ type Archiver struct {
 	archiveDir string
 	delay      time.Duration
 	retry      time.Duration
-	move       func(src, dst string) (string, error)
+	move       func(src string, ref fileops.Ref, dst string) (string, error)
 
 	mu      sync.Mutex
-	pending map[string]*time.Timer
+	pending map[string]*archival
 	closed  bool
 	// active counts running archiveFile calls. Timers add to it with mu held.
 	active sync.WaitGroup
+}
+
+// archival is a document that waits for its delay.
+type archival struct {
+	ref   fileops.Ref
+	timer *time.Timer
 }
 
 // NewArchiver creates an Archiver. If archiveDir is empty, it returns nil
@@ -47,13 +53,14 @@ func NewArchiver(archiveDir string, delayStr string) (*Archiver, error) {
 		archiveDir: archiveDir,
 		delay:      delay,
 		retry:      max(delay, inUseRetry),
-		move:       fileops.Move,
-		pending:    make(map[string]*time.Timer),
+		move:       fileops.MoveRef,
+		pending:    make(map[string]*archival),
 	}, nil
 }
 
-// Schedule queues a file for archival after the configured delay.
-func (a *Archiver) Schedule(ingestPath string) {
+// Schedule queues a file that was made by fileops.Copy for archival after the
+// configured delay.
+func (a *Archiver) Schedule(ingestPath string, ref fileops.Ref) {
 	if a == nil {
 		return
 	}
@@ -62,18 +69,18 @@ func (a *Archiver) Schedule(ingestPath string) {
 	defer a.mu.Unlock()
 
 	if prev, ok := a.pending[ingestPath]; ok {
-		prev.Stop()
+		prev.timer.Stop()
 	}
-	a.startTimer(ingestPath, a.delay)
+	a.startTimer(ingestPath, ref, a.delay)
 	log.Printf("archive scheduled for %s in %s", filepath.Base(ingestPath), a.delay)
 }
 
 // startTimer archives the file after delay. The caller holds mu.
-func (a *Archiver) startTimer(ingestPath string, delay time.Duration) {
-	var timer *time.Timer
-	timer = time.AfterFunc(delay, func() {
+func (a *Archiver) startTimer(ingestPath string, ref fileops.Ref, delay time.Duration) {
+	next := &archival{ref: ref}
+	next.timer = time.AfterFunc(delay, func() {
 		a.mu.Lock()
-		if a.pending[ingestPath] != timer {
+		if a.pending[ingestPath] != next {
 			a.mu.Unlock()
 			return
 		}
@@ -82,20 +89,20 @@ func (a *Archiver) startTimer(ingestPath string, delay time.Duration) {
 		a.mu.Unlock()
 		defer a.active.Done()
 
-		a.archiveFile(ingestPath)
+		a.archiveFile(ingestPath, ref)
 	})
-	a.pending[ingestPath] = timer
+	a.pending[ingestPath] = next
 }
 
 // retryLater schedules the file again, unless it is already scheduled or the
 // Archiver is closed. It reports whether it did.
-func (a *Archiver) retryLater(ingestPath string) bool {
+func (a *Archiver) retryLater(ingestPath string, ref fileops.Ref) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, ok := a.pending[ingestPath]; ok || a.closed {
 		return false
 	}
-	a.startTimer(ingestPath, a.retry)
+	a.startTimer(ingestPath, ref, a.retry)
 	return true
 }
 
@@ -108,19 +115,20 @@ func (a *Archiver) Close() {
 
 	a.mu.Lock()
 	pending := a.pending
-	a.pending = make(map[string]*time.Timer)
+	a.pending = make(map[string]*archival)
 	a.closed = true
 	a.mu.Unlock()
 
-	for path, timer := range pending {
-		timer.Stop()
-		a.archiveFile(path)
+	for path, next := range pending {
+		next.timer.Stop()
+		a.archiveFile(path, next.ref)
 	}
 	a.active.Wait()
 }
 
-// archiveFile moves a single file from the ingest dir to the archive dir.
-func (a *Archiver) archiveFile(ingestPath string) {
+// archiveFile moves a single file, which was made by fileops.Copy, from the
+// ingest dir to the archive dir. Another file can have its name by now.
+func (a *Archiver) archiveFile(ingestPath string, ref fileops.Ref) {
 	filename := filepath.Base(ingestPath)
 
 	// File may already be consumed by Paperless.
@@ -137,9 +145,13 @@ func (a *Archiver) archiveFile(ingestPath string) {
 	ts := time.Now().Format("20060102-150405")
 	archiveName := fmt.Sprintf("%s_%s", ts, filename)
 	destPath := filepath.Join(a.archiveDir, archiveName)
-	destPath, err := a.move(ingestPath, destPath)
-	if (errors.Is(err, fileops.ErrInUse) || errors.Is(err, fileops.ErrChanged)) && a.retryLater(ingestPath) {
+	destPath, err := a.move(ingestPath, ref, destPath)
+	if (errors.Is(err, fileops.ErrInUse) || errors.Is(err, fileops.ErrChanged)) && a.retryLater(ingestPath, ref) {
 		log.Printf("archive: %s is in use by another program, trying again in %s", filename, a.retry)
+		return
+	}
+	if errors.Is(err, fileops.ErrMoved) {
+		log.Printf("archive: leaving %s for Paperless: %v", filename, err)
 		return
 	}
 	if err != nil {

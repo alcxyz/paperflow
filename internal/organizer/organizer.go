@@ -31,18 +31,22 @@ type Result struct {
 type Organizer struct {
 	config   *config.Config
 	ingester ingest.Ingester
+
+	// CheckDir is called before a file is moved, see fileops.CheckDir. It must
+	// not be nil.
+	CheckDir fileops.CheckDir
 }
 
 // NewOrganizer creates an Organizer with the given config.
 // The ingester is nil when ingestion is disabled.
 func NewOrganizer(cfg *config.Config, ingester ingest.Ingester) *Organizer {
-	return &Organizer{config: cfg, ingester: ingester}
+	return &Organizer{config: cfg, ingester: ingester, CheckDir: func(os.FileInfo) error { return nil }}
 }
 
 // ProcessFile sorts a file into the appropriate bucket/year/month directory
 // and optionally ingests it into Paperless-ngx.
 func (o *Organizer) ProcessFile(path string) (*Result, error) {
-	info, err := os.Lstat(path)
+	info, err := fileops.Describe(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
@@ -99,12 +103,12 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	// On a name collision, Move appends a timestamp suffix.
 	var sorted *os.File
 	if file != nil {
-		destPath, sorted, err = fileops.MoveOpen(file, destPath)
+		destPath, sorted, err = fileops.MoveOpen(file, destPath, o.CheckDir)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
 		}
 	} else {
-		destPath, err = fileops.Move(path, destPath)
+		destPath, err = fileops.MoveFile(path, info, destPath, o.CheckDir)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("moving %s to %s: %w", path, destDir, err)

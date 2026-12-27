@@ -26,6 +26,15 @@ import (
 // attempt.
 var retryDelay = 5 * time.Second
 
+// Replaced in tests.
+var (
+	statRoot = os.Stat
+	lstat    = (*os.Root).Lstat
+	named    = func() {}     // called between reading the names of files and examining them
+	listed   = func() {}     // called between listing the directory and watching it
+	watching = func(bool) {} // called right before (true) and after the watch is added
+)
+
 const (
 	defaultSettleDelay = 2 * time.Second
 	// defaultRootCheckInterval is how often Run checks that it still watches
@@ -54,6 +63,8 @@ type Watcher struct {
 
 	// root identifies the directory that Run watches.
 	root fs.FileInfo
+	// eventDir is the path that events have for watchDir.
+	eventDir string
 	// existing describes the entries of watchDir when Run started, by name.
 	existing map[string]fs.FileInfo
 
@@ -91,9 +102,10 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Watcher{
+	w := &Watcher{
 		config:            cfg,
 		watchDir:          filepath.Clean(cfg.WatchDir),
+		eventDir:          filepath.Clean(cfg.WatchDir),
 		organizer:         organizer.NewOrganizer(cfg, ingester),
 		notifier:          notify.NewNotifier(cfg),
 		archiver:          archiver,
@@ -102,7 +114,9 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		rootCheckInterval: defaultRootCheckInterval,
 		inUseRetry:        defaultInUseRetry,
 		pending:           make(map[string]*pendingEvent),
-	}, nil
+	}
+	w.organizer.CheckDir = w.checkDir
+	return w, nil
 }
 
 // Run starts watching cfg.WatchDir for Create, Rename, and Write events.
@@ -118,12 +132,13 @@ func (w *Watcher) Run() error {
 
 	// List the directory before watching it, so a file added in between is
 	// not mistaken for one that was already there.
-	w.root, err = statDir(w.watchDir)
+	w.root, err = fileops.StatDir(w.watchDir)
 	if err == nil {
-		w.existing, err = listDir(w.watchDir)
+		w.existing, err = w.listDir()
 	}
 	if err == nil {
-		err = fsw.Add(w.watchDir)
+		listed()
+		err = w.watch(fsw)
 	}
 	if err != nil {
 		w.notifier.SendOnce("watch", []string{w.watchDir}, "Failed to start", fmt.Sprintf("Cannot watch %s: %v", w.watchDir, err))
@@ -173,6 +188,30 @@ func (w *Watcher) Run() error {
 	return err
 }
 
+// watch starts to watch the directory that was listed, and returns an error if another
+// one has taken its place.
+func (w *Watcher) watch(fsw *fsnotify.Watcher) error {
+	dir, err := os.Open(w.watchDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if err := w.checkDir(info); err != nil {
+		return err
+	}
+	watching(true)
+	w.eventDir, err = addWatch(fsw, dir, w.watchDir)
+	watching(false)
+	if err != nil {
+		return err
+	}
+	return w.checkRoot()
+}
+
 // checkAPI verifies the Paperless API connection and token, with a few attempts.
 func (w *Watcher) checkAPI() error {
 	const maxRetries = 3
@@ -211,6 +250,9 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			if !ok {
 				return errors.New("file watcher closed unexpectedly")
 			}
+			if name, ok := strings.CutPrefix(event.Name, w.eventDir); ok {
+				event.Name = w.watchDir + name
+			}
 			// The watch ends when the directory itself is removed or renamed,
 			// even if a directory with the same name exists again by now.
 			if event.Name == w.watchDir && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
@@ -227,7 +269,8 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			}
 			log.Printf("watcher error: %v", err)
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				w.reconcile()
+				log.Printf("events were lost, rescanning %s", w.watchDir)
+				w.rescan()
 			}
 
 		case <-rootCheck:
@@ -251,23 +294,22 @@ func (w *Watcher) shutdown() {
 	w.notifier.Close()
 }
 
-// reconcile schedules the files in the watched directory after events were
-// lost. Files that were already there when Run started and have not changed
-// since stay where they are, as they do without an overflow.
-func (w *Watcher) reconcile() {
+// rescan schedules the files in the watched directory after events were lost.
+// Files that were already there when Run started and have not changed since stay
+// where they are, as they do without an overflow.
+func (w *Watcher) rescan() {
 	if w.rootReplaced() {
 		return // the next check stops Run
 	}
-	entries, err := listDir(w.watchDir)
+	entries, err := w.listDir()
 	if err != nil {
 		log.Printf("rescanning %s: %v", w.watchDir, err)
 		return
 	}
-	log.Printf("events were lost, rescanning %s", w.watchDir)
 	for name, info := range entries {
 		old, ok := w.existing[name]
-		if ok && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) {
-			continue
+		if ok && (old == nil || info == nil || old.Size() == info.Size() && old.ModTime().Equal(info.ModTime())) {
+			continue // unchanged, or not known to have changed
 		}
 		w.scheduleEvent(filepath.Join(w.watchDir, name))
 	}
@@ -276,47 +318,81 @@ func (w *Watcher) reconcile() {
 // rootReplaced reports whether watchDir no longer names the directory that Run
 // started to watch.
 func (w *Watcher) rootReplaced() bool {
+	err := w.checkRoot()
+	if errors.Is(err, fileops.ErrDirUnknown) {
+		log.Print(err)
+		return false
+	}
+	return err != nil
+}
+
+// checkRoot returns an error unless watchDir still names the directory that Run
+// started to watch: fileops.ErrDirUnknown if it could not be examined.
+func (w *Watcher) checkRoot() error {
 	if w.root == nil {
-		return false
+		return nil
 	}
-	info, err := os.Stat(w.watchDir)
+	info, err := statRoot(w.watchDir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Printf("checking %s: %v", w.watchDir, err)
-		return false
+		return fmt.Errorf("%w %s: %w", fileops.ErrDirUnknown, w.watchDir, err)
 	}
-	return err != nil || !os.SameFile(info, w.root)
+	if err != nil {
+		return w.errReplaced()
+	}
+	return w.checkDir(info)
 }
 
-// statDir describes dir, including the identity that os.SameFile compares. On
-// Windows, os.Stat leaves reading the identity to the first comparison, by which
-// time another directory can have the same name.
-func statDir(dir string) (fs.FileInfo, error) {
-	info, err := os.Stat(dir)
+// checkDir returns an error unless dir is the directory that Run started to watch.
+func (w *Watcher) checkDir(dir fs.FileInfo) error {
+	if w.root != nil && !os.SameFile(dir, w.root) {
+		return w.errReplaced()
+	}
+	return nil
+}
+
+func (w *Watcher) errReplaced() error {
+	return fmt.Errorf("%s is no longer the watched directory", w.watchDir)
+}
+
+// listDir describes the regular files in the watched directory by name. The
+// description is nil if the file could not be examined.
+//
+// Another directory can take its place meanwhile. The names and descriptions are
+// therefore read from one open directory, which must be the watched one: a
+// description from another one would make a file look changed.
+func (w *Watcher) listDir() (map[string]fs.FileInfo, error) {
+	dir, err := os.OpenRoot(w.watchDir)
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(info, info) {
-		return nil, fmt.Errorf("cannot identify %s", dir)
-	}
-	return info, nil
-}
-
-// listDir describes the regular files in dir by name.
-func listDir(dir string) (map[string]fs.FileInfo, error) {
-	entries, err := os.ReadDir(dir)
+	defer func() { _ = dir.Close() }()
+	info, err := dir.Stat(".")
 	if err != nil {
 		return nil, err
 	}
+	if err := w.checkDir(info); err != nil {
+		return nil, err
+	}
+	self, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = self.Close() }()
+	// ReadDir would also examine each file, and fail if it cannot examine one.
+	names, err := self.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	named()
 	files := make(map[string]fs.FileInfo)
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		info, err := entry.Info()
+	for _, name := range names {
+		info, err := lstat(dir, name)
 		if err != nil {
-			continue // Removed since the directory was read.
+			log.Printf("listing %s: %v", w.watchDir, err)
+			files[name] = nil
+		} else if info.Mode().IsRegular() {
+			files[name] = info
 		}
-		files[entry.Name()] = info
 	}
 	return files, nil
 }
@@ -398,14 +474,22 @@ func (w *Watcher) handleEvent(path string) {
 	}
 
 	// An event or a settling file can outlive the directory it was for.
-	if w.rootReplaced() {
-		log.Printf("skipping %s: %s is no longer the watched directory", filename, w.watchDir)
+	if err := w.checkRoot(); errors.Is(err, fileops.ErrDirUnknown) {
+		log.Printf("%v, trying %s again in %s", err, filename, w.inUseRetry)
+		w.retryLater(path)
+		return
+	} else if err != nil {
+		log.Printf("skipping %s: %v", filename, err)
 		return
 	}
 
-	// Check file exists (may have been moved by a prior event).
 	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return // moved by a prior event
+	}
 	if err != nil {
+		log.Printf("%v, trying again in %s", err, w.inUseRetry)
+		w.retryLater(path)
 		return
 	}
 	// Admit only regular files, without following symbolic links.
@@ -420,6 +504,11 @@ func (w *Watcher) handleEvent(path string) {
 	result, err := w.organizer.ProcessFile(path)
 	if errors.Is(err, fileops.ErrInUse) {
 		log.Printf("%s is in use by another program, trying again in %s", filename, w.inUseRetry)
+		w.retryLater(path)
+		return
+	}
+	if errors.Is(err, fileops.ErrDirUnknown) {
+		log.Printf("%v, trying %s again in %s", err, filename, w.inUseRetry)
 		w.retryLater(path)
 		return
 	}

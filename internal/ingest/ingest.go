@@ -37,11 +37,11 @@ type DirectoryIngester struct {
 
 // Ingest copies file into the consume directory and schedules archival.
 func (d *DirectoryIngester) Ingest(file *os.File, name string) error {
-	destPath, err := IngestDirectory(file, name, d.Dir)
+	destPath, ref, err := IngestDirectory(file, name, d.Dir)
 	if err != nil {
 		return err
 	}
-	d.Archiver.Schedule(destPath)
+	d.Archiver.Schedule(destPath, ref)
 	return nil
 }
 

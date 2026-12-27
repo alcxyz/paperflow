@@ -2,9 +2,11 @@ package fileops
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -57,5 +59,138 @@ func TestMoveToLongPath(t *testing.T) {
 	path, err := Move(src, filepath.Join(dir, "scan.pdf"))
 	if err != nil || readFile(t, path) != "document" {
 		t.Errorf("Move = %q, %v", path, err)
+	}
+}
+
+// A program can have a file open in a way that does not allow it to be removed, or even
+// read. The document must then not be copied, or it would be in both places, and be moved
+// once that program is done.
+func TestMoveNeverLeavesBothFiles(t *testing.T) {
+	moves := map[string]func(src, dst string, ref Ref) error{
+		"MoveFile": func(src, dst string, _ Ref) error { _, err := Move(src, dst); return err },
+		"MoveOpen": func(src, dst string, _ Ref) error {
+			in, err := Open(src)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = in.Close() }()
+			_, sorted, err := MoveOpen(in, dst, noCheck)
+			if err == nil {
+				_ = sorted.Close()
+			}
+			return err
+		},
+		"MoveRef": func(src, dst string, ref Ref) error { _, err := MoveRef(src, ref, dst); return err },
+	}
+	type kind struct {
+		move        string
+		share       uint32
+		crossDevice bool
+	}
+	var kinds []kind
+	for name := range moves {
+		for _, share := range []uint32{0, syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE} {
+			kinds = append(kinds, kind{name, share, false}, kind{name, share, true})
+		}
+	}
+	for _, k := range kinds {
+		move := moves[k.move]
+		// It returns the number of steps.
+		run := func(t *testing.T, openAt int) (steps int) {
+			useRename(t, renameNew, k.crossDevice)
+			doc, out := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+			writeFile(t, doc, "document")
+			in, err := Open(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src, ref, err := Copy(in, filepath.Join(t.TempDir(), "scan.pdf"))
+			_ = in.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var readers []*os.File
+			openReader := func() { // of all files there, also at a hidden name
+				for _, name := range dirNames(t, filepath.Dir(src)) {
+					if reader, err := open(filepath.Join(filepath.Dir(src), name), k.share, syscall.FILE_ATTRIBUTE_NORMAL); err == nil {
+						readers = append(readers, reader)
+					}
+				}
+			}
+			if openAt == 0 {
+				openReader()
+			}
+			atStep = func(string) {
+				if steps++; steps == openAt {
+					openReader()
+				}
+			}
+			err = move(src, filepath.Join(out, "scan.pdf"), ref)
+			atStep = func(string) {}
+			if openAt == 0 && !errors.Is(err, ErrInUse) {
+				t.Errorf("move while a program reads the file = %v, want %v", err, ErrInUse)
+			}
+			for _, reader := range readers {
+				_ = reader.Close()
+			}
+			if err != nil {
+				if !errors.Is(err, ErrInUse) || !fileExists(src) || len(dirNames(t, out)) != 0 {
+					t.Errorf("move = %v, destination = %v; want %v and only the original", err, dirNames(t, out), ErrInUse)
+				}
+				err = move(src, filepath.Join(out, "scan.pdf"), ref)
+			}
+			if err != nil || fileExists(src) || len(dirNames(t, out)) != 1 {
+				t.Errorf("move = %v, original there = %v, destination = %v; want only the moved file", err, fileExists(src), dirNames(t, out))
+			}
+			return steps
+		}
+		steps := run(t, -1)
+		for n := range steps + 1 {
+			t.Run(fmt.Sprintf("%+v/%d", k, n), func(t *testing.T) { run(t, n) })
+		}
+	}
+}
+
+// No program may write to the sorted copy until the original is gone, also where the copy
+// has to be opened again.
+func TestMoveKeepsWritersFromTheCopy(t *testing.T) {
+	run := func(t *testing.T, steadyIdentity bool) {
+		for step := 0; ; step++ {
+			src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+			writeFile(t, src, "document")
+			in, err := Open(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			steps := 0
+			atStep = func(at string) {
+				if steps++; steps == step+1 && at != "written" { // open for writing until it is closed
+					for _, name := range dirNames(t, sorted) {
+						if err := os.Truncate(filepath.Join(sorted, name), 0); err == nil && steadyIdentity && fileExists(filepath.Join(sorted, "scan.pdf")) {
+							t.Errorf("the sorted copy was changed at %q", at)
+						}
+					}
+				}
+			}
+			path, moved, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf"))
+			atStep = func(string) {}
+			_ = in.Close()
+			if err == nil {
+				_ = moved.Close()
+			}
+			if !fileExists(src) && (err != nil || readFile(t, path) != "document") {
+				t.Errorf("move changed at step %d = %v, and the document is gone", step, err)
+			}
+			if step >= steps {
+				break
+			}
+		}
+	}
+	// With a new identity, the copy is opened again. A change before that is noticed.
+	for name, renameFile := range renames {
+		t.Run(name, func(t *testing.T) {
+			useRename(t, renameFile, false)
+			run(t, name == "renameNew")
+		})
 	}
 }

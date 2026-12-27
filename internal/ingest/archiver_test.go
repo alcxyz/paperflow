@@ -48,10 +48,17 @@ func TestArchiver_ScheduleAndWait(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a.Schedule(ingestFile)
+	schedule(t, a, ingestFile)
 
-	// Wait for the timer to fire.
-	time.Sleep(150 * time.Millisecond)
+	// Wait for the timer to fire and the file to be moved.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if entries, err := os.ReadDir(archiveDir); err == nil && len(entries) == 1 && !strings.HasPrefix(entries[0].Name(), ".") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the file was not archived")
+		}
+	}
 
 	// File should be gone from ingest dir.
 	if _, err := os.Stat(ingestFile); !os.IsNotExist(err) {
@@ -99,7 +106,7 @@ func TestArchiver_CloseFlushesImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a.Schedule(ingestFile)
+	schedule(t, a, ingestFile)
 	a.Close()
 
 	// File should be archived immediately.
@@ -126,7 +133,7 @@ func TestArchiver_MissingFileSkipped(t *testing.T) {
 	}
 
 	// Schedule a file that doesn't exist.
-	a.Schedule(filepath.Join(tmp, "nonexistent.pdf"))
+	schedule(t, a, filepath.Join(tmp, "nonexistent.pdf"))
 
 	time.Sleep(150 * time.Millisecond)
 
@@ -160,7 +167,7 @@ func TestArchiver_MultipleFiles(t *testing.T) {
 	}
 
 	for _, f := range files {
-		a.Schedule(filepath.Join(ingestDir, f))
+		schedule(t, a, filepath.Join(ingestDir, f))
 	}
 
 	a.Close()
@@ -184,12 +191,12 @@ func TestArchiver_CloseWaitsForRunningArchival(t *testing.T) {
 		t.Fatal(err)
 	}
 	started, finish := make(chan struct{}), make(chan struct{})
-	a.move = func(_, dst string) (string, error) {
+	a.move = func(_ string, _ fileops.Ref, dst string) (string, error) {
 		close(started)
 		<-finish
 		return dst, nil
 	}
-	a.Schedule(path)
+	schedule(t, a, path)
 	<-started
 
 	closed := make(chan struct{})
@@ -231,13 +238,13 @@ func TestArchiver_RetriesFileInUse(t *testing.T) {
 			}
 			a.retry = 5 * time.Millisecond
 			var moves atomic.Int32
-			a.move = func(_, dst string) (string, error) {
+			a.move = func(_ string, _ fileops.Ref, dst string) (string, error) {
 				if moves.Add(1) < 3 {
 					return "", tt.err
 				}
 				return dst, nil
 			}
-			a.Schedule(ingestFile)
+			schedule(t, a, ingestFile)
 			for deadline := time.Now().Add(10 * time.Second); moves.Load() < tt.moves && time.Now().Before(deadline); {
 				time.Sleep(time.Millisecond)
 			}
@@ -275,14 +282,87 @@ func TestArchiver_CloseEndsRetries(t *testing.T) {
 	}
 	a.retry = time.Millisecond
 	var moves atomic.Int32
-	a.move = func(string, string) (string, error) {
+	a.move = func(string, fileops.Ref, string) (string, error) {
 		moves.Add(1)
 		return "", fileops.ErrInUse
 	}
-	a.Schedule(ingestFile)
+	schedule(t, a, ingestFile)
 	a.Close()
 	time.Sleep(50 * time.Millisecond)
 	if got := moves.Load(); got != 1 {
 		t.Errorf("moves = %d, want 1", got)
+	}
+}
+
+// schedule ingests the content of the file at path under its name, and schedules that.
+// The file can be missing.
+func schedule(t *testing.T, a *Archiver, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		a.Schedule(path, fileops.Ref{})
+		return
+	}
+	src := filepath.Join(t.TempDir(), filepath.Base(path))
+	if err := errors.Join(err, os.Remove(path), os.WriteFile(src, data, 0644)); err != nil {
+		t.Fatal(err)
+	}
+	ingester := &DirectoryIngester{Dir: filepath.Dir(path), Archiver: a}
+	if err := ingester.Ingest(openFile(t, src), filepath.Base(path)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Paperless can take a document before it is archived, and another file can then get its
+// name, or another directory its place. That file is left for Paperless.
+func TestArchiver_ArchivesOnlyTheDocument(t *testing.T) {
+	replace := func(path, content string) error {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		return errors.Join(os.Rename(path, path+".old"), os.WriteFile(path, []byte(content), 0644), os.Chtimes(path, info.ModTime(), info.ModTime()))
+	}
+	tests := []struct {
+		name     string
+		change   func(path string) error
+		archived bool
+	}{
+		{"unchanged", func(string) error { return nil }, true},
+		{"another file of the same size and time", func(path string) error { return replace(path, "DOCUMENT") }, false},
+		// A new file can get the identity of one that was removed.
+		{"another file with the same identity", func(path string) error { return os.WriteFile(path, []byte("DOCUMENT"), 0644) }, false},
+		{"another directory", func(path string) error {
+			dir := filepath.Dir(path)
+			return errors.Join(os.Rename(dir, dir+".old"), os.Mkdir(dir, 0755), os.WriteFile(path, []byte("document"), 0644))
+		}, false},
+		// Some network file systems change it.
+		{"new identity", func(path string) error { return replace(path, "document") }, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			ingestDir, archiveDir := filepath.Join(tmp, "ingest"), filepath.Join(tmp, "archive")
+			a, err := NewArchiver(archiveDir, "1h")
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := filepath.Join(tmp, "scan.pdf")
+			if err := os.WriteFile(src, []byte("document"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			ingester := &DirectoryIngester{Dir: ingestDir, Archiver: a}
+			if err := ingester.Ingest(openFile(t, src), "scan.pdf"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(ingestDir, "scan.pdf")
+			if err := tt.change(path); err != nil {
+				t.Fatal(err)
+			}
+			a.Close()
+			if _, err := os.Stat(path); os.IsNotExist(err) != tt.archived {
+				t.Errorf("file in the ingest directory: %v, want archived = %v", err, tt.archived)
+			}
+		})
 	}
 }

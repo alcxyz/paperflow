@@ -86,6 +86,9 @@ func (b writeBlock) check() error {
 	return nil
 }
 
+// held reports whether other programs are kept out.
+func (b writeBlock) held() bool { return b.file != nil }
+
 // release lets other programs write to the file again. Closing the file does so
 // too.
 func (b writeBlock) release() {

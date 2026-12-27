@@ -1,7 +1,7 @@
 # ADR-016: Rescan after lost events, stop when the watch directory is lost
 
 **Status:** Accepted
-**Date:** 2026-12-25, updated 2026-12-25 (check before processing, per [#7](https://github.com/alcxyz/paperflow/issues/7))
+**Date:** 2026-12-25, updated 2026-12-27 (check before processing and moving, per [#7](https://github.com/alcxyz/paperflow/issues/7) and [#50](https://github.com/alcxyz/paperflow/pull/50))
 **Applies to:** `internal/watcher/watcher.go`
 
 ## Context
@@ -11,7 +11,7 @@ The operating system drops file events when too many arrive at once, and reports
 ## Decision
 
 - **Lost events:** list the watch directory again and process its files as if their events had arrived. Files that were already there when paperflow started, and have not changed since, stay where they are.
-- **Lost directory:** stop with an error and a notification. Paperflow notices this from the event for the directory itself, and checks once a minute that the path still names the directory it started with, because an unmount or a renamed parent directory causes no event. On Windows, renaming the directory itself causes none either. Paperflow makes the same check before it processes a file or lists the directory again, so files in a directory that took its place stay where they are.
+- **Lost directory:** stop with an error and a notification. Paperflow notices this from the event for the directory itself, and checks once a minute that the path still names the directory it started with, because an unmount or a renamed parent directory causes no event. On Windows, renaming the directory itself causes none either. Paperflow makes the same check before it processes a file, on the directory it has opened for a move, and before it lists the directory again, so files in a directory that took its place stay where they are. A listing is read from one open directory, so that no description comes from another one.
 - **Shutdown:** drop files that are still settling, finish the files being processed, then flush the archive, then the notifications. A second interrupt ends the process at once.
 
 ## Alternatives Considered
@@ -22,5 +22,9 @@ The operating system drops file events when too many arrive at once, and reports
 
 ## Consequences
 
-- Files that arrive while the directory is unavailable or paperflow is restarting are not processed until they change or are added again, as for any file that is there at startup.
+- If the directory is replaced while paperflow starts, it does not start. On Linux, the watch is added through the open directory, so it is on the directory that was listed. This needs `/proc`. Elsewhere, a watch can only be added by path. A directory that was there only in that instant would then be watched instead, until paperflow restarts.
+- The watched directory is recognized by its identity. On some network shares, that only depends on the path, so another directory at the same path cannot be told apart from the earlier one with new files in it. The time of creation does not help: servers that do not store it report the last change instead. An event there means a new or changed file, whichever directory it is in. A rescan after lost events can also find files that were in that other directory before ([#62](https://github.com/alcxyz/paperflow/issues/62)).
+- Files that arrive while the directory is unavailable or paperflow is starting are not processed until they change or are added again, as for any file that is there at startup. One that arrives in the instant between listing the directory and watching it is also found by a rescan after lost events.
+- A move works in the directory that it opened at its start, see [ADR-005](ADR-005-cross-device-move-fallback.md). If the directory is replaced during the move, the document is still sorted in the earlier directory and then ingested. If the ingest directory is inside the watch directory, it can be ingested into the new one.
+- If the watch directory cannot be examined, or the file itself when its event is handled, the file is tried again every 30 seconds, and each attempt is logged.
 - Shutdown can take as long as the running upload and those queued behind it. A service manager may end the process earlier when its own stop timeout expires.

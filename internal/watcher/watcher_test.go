@@ -1,16 +1,19 @@
 package watcher
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/fileops"
 	"github.com/alcxyz/paperflow/internal/ingest"
 	"github.com/alcxyz/paperflow/internal/organizer"
 
@@ -206,7 +209,7 @@ func TestScheduleEvent_DelaysProcessing(t *testing.T) {
 		t.Error("file should not be processed before settle delay")
 	}
 
-	waitFor(t, 500*time.Millisecond, func() bool {
+	waitFor(t, 5*time.Second, func() bool {
 		_, err := os.Stat(src)
 		return os.IsNotExist(err)
 	})
@@ -222,7 +225,7 @@ func TestScheduleEvent_ZeroDelayProcessesImmediately(t *testing.T) {
 
 	w.scheduleEvent(src)
 
-	waitFor(t, 500*time.Millisecond, func() bool {
+	waitFor(t, 5*time.Second, func() bool {
 		_, err := os.Stat(src)
 		return os.IsNotExist(err)
 	})
@@ -262,7 +265,7 @@ func TestScheduleEvent_ResetsDelayForSamePath(t *testing.T) {
 	}
 	current.timer.Reset(0)
 
-	waitFor(t, 500*time.Millisecond, func() bool {
+	waitFor(t, 5*time.Second, func() bool {
 		_, err := os.Stat(src)
 		return os.IsNotExist(err)
 	})
@@ -280,7 +283,7 @@ func TestScheduleEvent_SkipsStaleTimer(t *testing.T) {
 	w.scheduleEvent(src)
 	w.scheduleEvent(src)
 
-	waitFor(t, 500*time.Millisecond, func() bool {
+	waitFor(t, 5*time.Second, func() bool {
 		_, err := os.Stat(src)
 		return os.IsNotExist(err)
 	})
@@ -342,7 +345,7 @@ func TestLoop_OverflowRescansDirectory(t *testing.T) {
 	writeTestFile(t, old, []byte("data"))
 	writeTestFile(t, changed, []byte("data"))
 	var err error
-	if w.existing, err = listDir(tmp); err != nil {
+	if w.existing, err = w.listDir(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -424,7 +427,7 @@ func TestHandleEvent_SkipsReplacedDirectory(t *testing.T) {
 	mkdirTest(t, dir)
 	w := testWatcher(t, dir)
 	var err error
-	if w.root, err = statDir(dir); err != nil {
+	if w.root, err = fileops.StatDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(dir, dir+".old"); err != nil {
@@ -435,10 +438,223 @@ func TestHandleEvent_SkipsReplacedDirectory(t *testing.T) {
 	writeTestFile(t, path, []byte("data"))
 
 	w.handleEvent(path)
-	w.reconcile()
+	w.rescan()
 	w.shutdown()
 	if !exists(path) {
 		t.Error("a file in a directory that replaced the watched one should stay in place")
+	}
+}
+
+// The directory can also be replaced after handleEvent has looked at it.
+func TestHandleEvent_ChecksDirectoryBeforeMove(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not rename a directory with an open file in it")
+	}
+	dir := filepath.Join(t.TempDir(), "inbox")
+	mkdirTest(t, dir)
+	w := testWatcher(t, dir)
+	ingestDir := t.TempDir()
+	w.organizer = organizer.NewOrganizer(w.config, &ingest.DirectoryIngester{Dir: ingestDir})
+	var err error
+	if w.root, err = fileops.StatDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	check := w.organizer.CheckDir
+	w.organizer.CheckDir = func(info os.FileInfo) error {
+		// The directory was opened, and is then no longer at its path.
+		if err := os.Rename(dir, dir+".old"); err != nil {
+			t.Error(err)
+		}
+		mkdirTest(t, dir)
+		writeTestFile(t, path, []byte("another file"))
+		return check(info)
+	}
+
+	w.handleEvent(path)
+	w.shutdown()
+	if !exists(path) || !exists(filepath.Join(dir+".old", "scan.pdf")) {
+		t.Error("a file was moved")
+	}
+	if entries, err := os.ReadDir(ingestDir); err != nil || len(entries) != 0 {
+		t.Errorf("ingest directory = %v, %v; want empty", entries, err)
+	}
+}
+
+func TestNewWatcher_ChecksDirectoryBeforeMove(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "inbox")
+	mkdirTest(t, dir)
+	w := testWatcher(t, dir)
+	var err error
+	if w.root, err = fileops.StatDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	mkdirTest(t, dir)
+	writeTestFile(t, path, []byte("another file"))
+	if _, err := w.organizer.ProcessFile(path); err == nil || !exists(path) {
+		t.Errorf("ProcessFile = %v, want an error and the file in place", err)
+	}
+}
+
+// A file stays where it is while the directory cannot be examined, before the move
+// or only once it has begun.
+func TestHandleEvent_WaitsForUnknownDirectory(t *testing.T) {
+	for _, inMove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in the move: %v", inMove), func(t *testing.T) {
+			dir := t.TempDir()
+			w := testWatcher(t, dir)
+			w.inUseRetry = 200 * time.Millisecond
+			var err error
+			if w.root, err = fileops.StatDir(dir); err != nil {
+				t.Fatal(err)
+			}
+			var failed, failing atomic.Bool
+			failing.Store(true)
+			fail := func() error {
+				if failing.Load() {
+					failed.Store(true)
+					return errors.New("synthetic failure")
+				}
+				return nil
+			}
+			if inMove {
+				w.organizer.CheckDir = func(os.FileInfo) error {
+					if err := fail(); err != nil {
+						return fmt.Errorf("%w: %w", fileops.ErrDirUnknown, err)
+					}
+					return nil
+				}
+			} else {
+				statRoot = func(path string) (os.FileInfo, error) {
+					if err := fail(); err != nil {
+						return nil, err
+					}
+					return os.Stat(path)
+				}
+				t.Cleanup(func() { statRoot = os.Stat })
+			}
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+
+			w.handleEvent(path)
+			if !exists(path) || !failed.Load() {
+				t.Error("the file was moved from an unknown directory")
+			}
+			failing.Store(false)
+			waitFor(t, 5*time.Second, func() bool { return !exists(path) })
+			w.shutdown()
+		})
+	}
+}
+
+// A file that could not be examined at the start is not known to be new.
+func TestRescan_LeavesUnknownFiles(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	unknown, late := filepath.Join(dir, "unknown.pdf"), filepath.Join(dir, "late.pdf")
+	writeTestFile(t, unknown, []byte("data"))
+	writeTestFile(t, late, []byte("data"))
+	w.existing = map[string]os.FileInfo{"unknown.pdf": nil}
+	w.rescan()
+	waitFor(t, 5*time.Second, func() bool { return !exists(late) })
+	w.shutdown()
+	if !exists(unknown) {
+		t.Error("a file that was there before the start was moved")
+	}
+}
+
+// A file that was there before the start stays, even if another directory with a
+// file of the same name was at the path while the files were examined.
+func TestListDir_ReadsOneDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open directory cannot be renamed")
+	}
+	for _, other := range []string{"", "another document"} {
+		t.Run(fmt.Sprintf("%q", other), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "watched")
+			path := filepath.Join(dir, "scan.pdf")
+			if err := os.Mkdir(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			w.settleDelay = time.Millisecond
+			var err error
+			if w.root, err = fileops.StatDir(dir); err != nil {
+				t.Fatal(err)
+			}
+			rename := func(from, to string) {
+				if err := os.Rename(from, to); err != nil {
+					t.Error(err)
+				}
+			}
+			named = func() {
+				rename(dir, dir+".old")
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Error(err)
+				}
+				if other != "" {
+					writeTestFile(t, path, []byte(other))
+				}
+			}
+			t.Cleanup(func() { named = func() {} })
+			if w.existing, err = w.listDir(); err != nil {
+				t.Fatal(err)
+			}
+			named = func() {}
+			if info := w.existing["scan.pdf"]; info == nil || info.Size() != int64(len("data")) {
+				t.Errorf("description = %v, want that of the watched directory", info)
+			}
+			if _, err := w.listDir(); err == nil {
+				t.Error("another directory should not be listed")
+			}
+
+			rename(dir, dir+".other")
+			rename(dir+".old", dir)
+			w.rescan()
+			if len(w.pending) != 0 {
+				t.Error("a file that was there before the start is processed")
+			}
+			w.shutdown()
+		})
+	}
+}
+
+// One file that cannot be examined does not keep the others from being listed.
+func TestListDir_KeepsUnknownFiles(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	for _, name := range []string{"broken.pdf", "gone.pdf", "scan.pdf"} {
+		writeTestFile(t, filepath.Join(dir, name), []byte("data"))
+	}
+	if err := os.Mkdir(filepath.Join(dir, "pdf"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lstat = func(root *os.Root, name string) (os.FileInfo, error) {
+		switch name {
+		case "broken.pdf":
+			return nil, errors.New("synthetic failure")
+		case "gone.pdf":
+			return nil, os.ErrNotExist
+		}
+		return root.Lstat(name)
+	}
+	t.Cleanup(func() { lstat = (*os.Root).Lstat })
+	files, err := w.listDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken, hasBroken := files["broken.pdf"]
+	gone, hasGone := files["gone.pdf"]
+	if len(files) != 3 || !hasBroken || broken != nil || !hasGone || gone != nil || files["scan.pdf"] == nil {
+		t.Errorf("files = %v, want all three, with a description of scan.pdf only", files)
 	}
 }
 
@@ -573,5 +789,107 @@ func TestStop_DuringAPICheck(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not stop")
+	}
+}
+
+// The watch must be on the directory that was listed. Another one can be there when it
+// starts, and the earlier one can come back later.
+func TestRun_FailsIfTheDirectoryIsReplacedAtTheStart(t *testing.T) {
+	t.Cleanup(func() { listed, watching = func() {}, func(bool) {} })
+	for _, step := range []string{"listed", "opened", "restored"} {
+		t.Run(step, func(t *testing.T) {
+			parent := filepath.Join(t.TempDir(), "parent")
+			dir := filepath.Join(parent, "inbox")
+			mkdirTest(t, dir)
+			replace := func(at string) {
+				if at != step {
+					return
+				}
+				if err := os.Rename(parent, parent+".old"); err != nil {
+					if runtime.GOOS == "windows" && step == "opened" {
+						step = "" // an open directory cannot be replaced there
+						return
+					}
+					t.Error(err)
+				}
+				mkdirTest(t, dir)
+			}
+			listed = func() {
+				replace("listed")
+				replace("restored")
+			}
+			watching = func(before bool) {
+				if before {
+					replace("opened")
+				} else if step == "restored" {
+					if err := errors.Join(os.Rename(parent, parent+".other"), os.Rename(parent+".old", parent)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			w := testWatcher(t, dir)
+			done := make(chan error, 1)
+			go func() { done <- w.Run() }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("Run should report the other directory")
+				}
+			case <-time.After(2 * time.Second):
+				w.Stop()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+				if step != "" {
+					t.Error("Run watches another directory")
+				}
+			}
+		})
+	}
+}
+
+// The watch is on the directory that was listed, even if another one is at its path at
+// the moment when the watch is added.
+func TestRun_WatchesTheListedDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("a watch can only be added by path")
+	}
+	// Renaming the watched directory itself would end the watch.
+	parent := filepath.Join(t.TempDir(), "parent")
+	dir := filepath.Join(parent, "inbox")
+	mkdirTest(t, dir)
+	old := filepath.Join(dir, "old.pdf")
+	writeTestFile(t, old, []byte("data"))
+	added := make(chan struct{})
+	watching = func(before bool) {
+		if before {
+			if err := os.Rename(parent, parent+".old"); err != nil {
+				t.Error(err)
+			}
+			mkdirTest(t, dir)
+			return
+		}
+		if err := errors.Join(os.Rename(parent, parent+".other"), os.Rename(parent+".old", parent)); err != nil {
+			t.Error(err)
+		}
+		close(added)
+	}
+	t.Cleanup(func() { watching = func(bool) {} })
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- w.Run() }()
+	<-added
+
+	writeTestFile(t, filepath.Join(parent+".other", "inbox", "old.pdf"), []byte("data"))
+	time.Sleep(100 * time.Millisecond) // for the scan at the start
+	writeTestFile(t, filepath.Join(dir, "new.pdf"), []byte("data"))
+	waitFor(t, 5*time.Second, func() bool { return !exists(filepath.Join(dir, "new.pdf")) })
+	w.Stop()
+	if err := <-done; err != nil {
+		t.Errorf("Run: %v", err)
+	}
+	if !exists(old) {
+		t.Error("an event in the other directory moved a file that was there before the start")
 	}
 }

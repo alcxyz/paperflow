@@ -299,6 +299,9 @@ Copy-based operations require a destination that accepts permission changes.
 This excludes NFS exports where ownership mapping causes chmod to be rejected,
 and FAT/exFAT mounts that reject chmod.
 
+Paperflow must be allowed to read the directories that it moves or copies files
+into, not only to write to them.
+
 ## Ingest archive (directory mode)
 
 When using directory-mode ingestion, Paperless-ngx may re-ingest files from its consume directory after a restart. To prevent this, paperflow can automatically move files from the consume directory to a separate archive after a configurable delay:
@@ -443,6 +446,7 @@ paperflow/
       config.go          # Config loading, XDG paths, defaults, checks
     fileops/
       fileops.go         # Atomic copies, moves, collision-free paths
+      folder.go          # Files in an open directory
     ingest/
       ingest.go          # Ingester interface and selection
       api.go             # Paperless API ingestion + auth check

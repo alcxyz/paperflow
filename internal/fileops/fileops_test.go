@@ -1,6 +1,7 @@
 package fileops
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -8,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -247,15 +250,15 @@ func TestCopyFailsOnUnsearchableDir(t *testing.T) {
 
 // Another program can create a file at the chosen name right before the rename.
 func TestMoveKeepsLateArrival(t *testing.T) {
-	moves := map[string]func(src, dst string) (string, error){
-		"rename": Move,
-		"copy": func(src, dst string) (string, error) {
+	moves := map[string]func(t *testing.T, src, dst string) (string, error){
+		"rename": func(_ *testing.T, src, dst string) (string, error) { return Move(src, dst) },
+		"copy": func(t *testing.T, src, dst string) (string, error) {
 			in, err := Open(src)
 			if err != nil {
 				return "", err
 			}
 			defer func() { _ = in.Close() }()
-			path, moved, err := moveCopy(in, dst)
+			path, moved, err := moveCopyTo(t, in, dst)
 			if err == nil {
 				_ = moved.Close()
 			}
@@ -277,7 +280,7 @@ func TestMoveKeepsLateArrival(t *testing.T) {
 				}
 			}
 			t.Cleanup(func() { atStep = func(string) {} })
-			path, err := move(src, dst)
+			path, err := move(t, src, dst)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -291,9 +294,91 @@ func TestMoveKeepsLateArrival(t *testing.T) {
 	}
 }
 
-func TestRenameNew(t *testing.T) {
-	for name, rename := range map[string]func(src, dst string) error{"renameNew": renameNew, "renameChecked": renameChecked} {
+// A move to another file system opens the file after it was described. Another file
+// that is there by then, or the target of a link, is not copied anywhere.
+func TestMoveCopiesOnlyTheDescribedFile(t *testing.T) {
+	skipOnOverlay(t)
+	tests := map[string]func(t *testing.T, src, other string) func(){
+		"replaced": func(t *testing.T, src, other string) func() {
+			writeFile(t, src, "document")
+			return func() {
+				if err := os.Rename(other, src); err != nil {
+					t.Error(err)
+				}
+			}
+		},
+		"link": func(t *testing.T, src, other string) func() {
+			if err := os.Symlink(other, src); err != nil {
+				t.Skip(err)
+			}
+			return func() {}
+		},
+	}
+	for name, prepare := range tests {
 		t.Run(name, func(t *testing.T) {
+			dir, sorted := t.TempDir(), t.TempDir()
+			src, other := filepath.Join(dir, "scan.pdf"), filepath.Join(dir, "other.pdf")
+			writeFile(t, other, "private")
+			change := prepare(t, src, other)
+			atStep = func(at string) {
+				switch at {
+				case "opening":
+					change()
+				case "creating":
+					t.Error("a copy was started")
+				}
+			}
+			rename = func(_, _ entry) error { return syscall.EXDEV }
+			if runtime.GOOS == "windows" {
+				rename = func(_, _ entry) error { return syscall.Errno(17) }
+			}
+			t.Cleanup(func() { atStep, rename = func(string) {}, renameNew })
+			if _, err := Move(src, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, ErrMoved) {
+				t.Errorf("Move = %v, want %v", err, ErrMoved)
+			}
+			if names := dirNames(t, sorted); len(names) != 0 {
+				t.Errorf("destination directory = %v, want empty", names)
+			}
+		})
+	}
+}
+
+// Only a move to another file system may write a copy. A file that is gone when it
+// is renamed was moved or removed on purpose, or its directory was replaced.
+func TestMoveOpenDoesNotCopyAfterOtherErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open file keeps its name until it is closed")
+	}
+	src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	atStep = func(at string) {
+		switch at {
+		case "placing":
+			if err := os.Remove(src); err != nil {
+				t.Error(err)
+			}
+		case "copied":
+			t.Error("a copy was written")
+		}
+	}
+	t.Cleanup(func() { atStep = func(string) {} })
+	if _, _, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"), noCheck); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("MoveOpen = %v, want %v", err, fs.ErrNotExist)
+	}
+	if names := dirNames(t, sorted); len(names) != 0 {
+		t.Errorf("destination directory = %v, want empty", names)
+	}
+}
+
+func TestRenameNew(t *testing.T) {
+	for name, renameFile := range renames {
+		t.Run(name, func(t *testing.T) {
+			rename := func(src, dst string) error { return renameFile(entryAt(t, src), entryAt(t, dst)) }
 			dir := t.TempDir()
 			src, dst := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 			writeFile(t, src, "a")
@@ -313,6 +398,29 @@ func TestRenameNew(t *testing.T) {
 			}
 		})
 	}
+}
+
+// renameWithNewIdentity is a rename on a file system that changes the identity.
+func renameWithNewIdentity(src, dst entry) error {
+	if err := renameNew(src, dst); err != nil {
+		return err
+	}
+	if info, err := dst.lstat(); err != nil || !info.Mode().IsRegular() {
+		return err
+	}
+	old := entry{dst.dir, dst.name + ".old"}
+	if err := renameNew(dst, old); err != nil {
+		return err
+	}
+	data, err := dst.dir.root.ReadFile(old.name)
+	if err != nil {
+		return err
+	}
+	info, err := old.lstat()
+	if err != nil {
+		return err
+	}
+	return errors.Join(dst.dir.root.WriteFile(dst.name, data, info.Mode().Perm()), dst.dir.root.Chtimes(dst.name, info.ModTime(), info.ModTime()), old.remove())
 }
 
 func TestCandidate(t *testing.T) {
@@ -400,6 +508,16 @@ func TestRemoveOriginal(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, ErrChanged.Error(), ""},
+		{"replaced by a link", func(t *testing.T, src string) {
+			other := filepath.Join(t.TempDir(), "other.pdf")
+			writeFile(t, other, "document")
+			if err := os.Remove(src); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, src); err != nil {
+				t.Skip(err)
+			}
+		}, ErrChanged.Error(), "document"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -410,15 +528,14 @@ func TestRemoveOriginal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			copied, sum, err := copyToTemp(in, sorted)
+			copied, err := copyToTemp(in, entryAt(t, filepath.Join(sorted, "scan.pdf")).dir, nil)
 			_ = in.Close()
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = copied.Close() }()
-
+			defer copied.discard()
 			tt.change(t, src)
-			err = removeOriginal(src, sum)
+			err = claimAndRemove(entryAt(t, src), copied.sum)
 			if (err == nil) != (tt.want == "") || (err != nil && !strings.Contains(err.Error(), tt.want)) {
 				t.Fatalf("removeOriginal = %v, want %q", err, tt.want)
 			}
@@ -437,6 +554,121 @@ func TestRemoveOriginal(t *testing.T) {
 	}
 }
 
+// Whatever is claimed gets its name back unless it is the document. What replaces it at
+// the hidden name at any later time does not, whatever either of them is.
+func TestClaimPutsBackOnlyWhatItTook(t *testing.T) {
+	skipOnOverlay(t)
+	document := Sum(sha256.Sum256([]byte("document")))
+	claimed := map[string]func(path string) error{
+		"document":     func(path string) error { return os.WriteFile(path, []byte("document"), 0644) },
+		"another file": func(path string) error { return os.WriteFile(path, []byte("another"), 0644) },
+		"unreadable file": func(path string) error {
+			if err := os.WriteFile(path, []byte("document"), 0); err != nil {
+				return err
+			}
+			if file, err := os.Open(path); err == nil {
+				_ = file.Close()
+				return errors.New("every file can be read here")
+			}
+			return nil
+		},
+		"link":      func(path string) error { return os.Symlink("somewhere", path) },
+		"directory": func(path string) error { return os.Mkdir(path, 0755) },
+	}
+	addPipe(claimed)
+	other := filepath.Join(t.TempDir(), "other.pdf")
+	writeFile(t, other, "document") // the same content, so that only the identity differs
+	replacements := map[string]func(path string) error{
+		"file": claimed["document"],
+		"link": func(path string) error { return os.Symlink(other, path) },
+	}
+	for first, create := range claimed {
+		for second, replace := range replacements {
+			t.Run(first+" replaced by a "+second, func(t *testing.T) {
+				t.Cleanup(func() { atStep = func(string) {} })
+				for step := 0; ; step++ {
+					dir := t.TempDir()
+					src := filepath.Join(dir, "scan.pdf")
+					if err := create(src); err != nil {
+						t.Skip(err)
+					}
+					want, err := Describe(src)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var steps []string
+					replaced, refused := false, false
+					atStep = func(at string) {
+						// No system call renames only a certain file, see ADR-005.
+						if at != "claiming" && at != "placing" && at != "renaming" {
+							steps = append(steps, at)
+						}
+						if len(steps) != step+1 || replaced {
+							return
+						}
+						for _, name := range dirNames(t, dir) {
+							if hidden := filepath.Join(dir, name); strings.HasPrefix(name, hiddenPrefix) {
+								replaced = true
+								err := errors.Join(os.Remove(hidden), replace(hidden))
+								info, lstatErr := Describe(hidden)
+								if err = errors.Join(err, lstatErr); err == nil && !os.SameFile(info, want) {
+									continue
+								} else if runtime.GOOS == "windows" { // an open file cannot always be replaced
+									refused = true
+								} else {
+									t.Errorf("no other file at step %q: %v", at, err)
+								}
+							}
+						}
+					}
+					err = claimAndRemove(entryAt(t, src), document)
+					atStep = func(string) {}
+					info, lstatErr := os.Lstat(src)
+					if refused {
+						t.Logf("a program cannot replace the file at step %d", step)
+					} else if !replaced && first == "document" {
+						if err != nil || lstatErr == nil {
+							t.Errorf("removeOriginal = %v, original: %v; want it removed", err, lstatErr)
+						}
+					} else if !replaced && (lstatErr != nil || !os.SameFile(info, want)) {
+						t.Errorf("removeOriginal = %v, %v; want the file at its name", err, lstatErr)
+					} else if replaced && lstatErr == nil {
+						t.Errorf("replaced at step %d of %q: removeOriginal = %v, and the replacement has the name", step, steps, err)
+					}
+					if step >= len(steps) {
+						break
+					}
+				}
+			})
+		}
+	}
+}
+
+// entryAt returns the entry for path, whose directory stays open until the test ends.
+func entryAt(t *testing.T, path string) entry {
+	t.Helper()
+	dir, err := openFolder(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dir.close)
+	return entry{dir, filepath.Base(path)}
+}
+
+func moveCopyTo(t *testing.T, in *os.File, dst string) (string, *os.File, error) {
+	t.Helper()
+	return moveCopy(in, nil, entryAt(t, in.Name()), entryAt(t, dst), nil)
+}
+
+func claimAndRemove(src entry, sum Sum) error {
+	taken, err := claim(src)
+	if err != nil {
+		return fmt.Errorf("the original stays: %w", err)
+	}
+	defer taken.close()
+	return taken.removeOriginal(sum)
+}
+
 func fileExists(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
@@ -448,7 +680,19 @@ func copyPath(src, dst string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = in.Close() }()
-	return Copy(in, dst)
+	path, _, err := Copy(in, dst)
+	return path, err
+}
+
+func noCheck(fs.FileInfo) error { return nil }
+
+// Move moves whatever file is at src.
+func Move(src, dst string) (string, error) {
+	want, err := Describe(src)
+	if err != nil {
+		return "", err
+	}
+	return MoveFile(src, want, dst, noCheck)
 }
 
 func TestMoveOpen(t *testing.T) {
@@ -494,7 +738,7 @@ func TestMoveOpen(t *testing.T) {
 			placeMu.Lock()
 			done := make(chan error, 1)
 			go func() {
-				_, _, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"))
+				_, _, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"), noCheck)
 				done <- err
 			}()
 			tt.change(t, src)
@@ -554,7 +798,7 @@ func TestMoveCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = in.Close() }()
-	path, moved, err := moveCopy(in, filepath.Join(sorted, "scan.pdf"))
+	path, moved, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,11 +825,11 @@ func TestCheckUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkUnchanged(path, before); err != nil {
+	if err := checkUnchanged(entryAt(t, path), before); err != nil {
 		t.Errorf("unchanged file: %v", err)
 	}
 	writeFile(t, path, "longer document")
-	if err := checkUnchanged(path, before); !errors.Is(err, ErrChanged) {
+	if err := checkUnchanged(entryAt(t, path), before); !errors.Is(err, ErrChanged) {
 		t.Errorf("changed file: %v, want %v", err, ErrChanged)
 	}
 	if runtime.GOOS != "windows" {
@@ -595,11 +839,11 @@ func TestCheckUnchanged(t *testing.T) {
 		if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkUnchanged(path, before); !errors.Is(err, ErrChanged) {
+		if err := checkUnchanged(entryAt(t, path), before); !errors.Is(err, ErrChanged) {
 			t.Errorf("changed file with the same size and time: %v, want %v", err, ErrChanged)
 		}
 	}
-	if err := checkUnchanged(filepath.Join(dir, "missing.pdf"), before); !errors.Is(err, ErrMoved) {
+	if err := checkUnchanged(entryAt(t, filepath.Join(dir, "missing.pdf")), before); !errors.Is(err, ErrMoved) {
 		t.Errorf("missing file: %v, want %v", err, ErrMoved)
 	}
 }
@@ -689,7 +933,7 @@ func writers() []writer {
 func testMoveCopyKeepsEdit(t *testing.T, step string, leased bool, writer writer) {
 	oldLeases := useLeases
 	t.Cleanup(func() {
-		useLeases, removeFile, atStep = oldLeases, os.Remove, func(string) {}
+		useLeases, removeFile, atStep = oldLeases, entry.remove, func(string) {}
 	})
 	useLeases = leased
 	dir, sorted := t.TempDir(), t.TempDir()
@@ -716,11 +960,11 @@ func testMoveCopyKeepsEdit(t *testing.T, step string, leased bool, writer writer
 		go func() { written <- write() }()
 		time.Sleep(30 * time.Millisecond)
 	}
-	removeFile = func(path string) error {
+	removeFile = func(file entry) error {
 		atStep("removing")
-		return os.Remove(path)
+		return file.remove()
 	}
-	_, moved, moveErr := moveCopy(in, filepath.Join(sorted, "scan.pdf"))
+	_, moved, moveErr := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf"))
 	if moveErr == nil {
 		_ = moved.Close()
 	}
@@ -746,8 +990,8 @@ func testMoveCopyKeepsEdit(t *testing.T, step string, leased bool, writer writer
 // The copy stays when the original cannot be removed.
 func TestMoveCopyKeepsTheCopy(t *testing.T) {
 	skipOnOverlay(t)
-	removeFile = func(string) error { return errors.New("synthetic failure") }
-	t.Cleanup(func() { removeFile = os.Remove })
+	removeFile = func(entry) error { return errors.New("synthetic failure") }
+	t.Cleanup(func() { removeFile = entry.remove })
 	dir, sorted := t.TempDir(), t.TempDir()
 	src := filepath.Join(dir, "scan.pdf")
 	writeFile(t, src, "document")
@@ -757,7 +1001,7 @@ func TestMoveCopyKeepsTheCopy(t *testing.T) {
 	}
 	defer func() { _ = in.Close() }()
 
-	path, moved, err := moveCopy(in, filepath.Join(sorted, "scan.pdf"))
+	path, moved, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,17 +1025,18 @@ func TestRemoveOriginalIgnoresChangesToTheCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copied, sum, err := copyToTemp(in, sorted)
+	copied, err := copyToTemp(in, entryAt(t, filepath.Join(sorted, "scan.pdf")).dir, nil)
 	_ = in.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = copied.Close() }()
-	writeFile(t, copied.Name(), "document with metadata")
-	if err := removeOriginal(src, sum); err != nil || fileExists(src) {
+	copied.release()
+	_ = copied.file.Close() // it keeps writers out on Windows
+	writeFile(t, copied.at.path(), "document with metadata")
+	if err := claimAndRemove(entryAt(t, src), copied.sum); err != nil || fileExists(src) {
 		t.Errorf("removeOriginal = %v, want the original removed", err)
 	}
-	if readFile(t, copied.Name()) != "document with metadata" {
+	if readFile(t, copied.at.path()) != "document with metadata" {
 		t.Error("the change to the copy is gone")
 	}
 }
@@ -811,7 +1056,7 @@ func TestMoveCopyFailureLeavesTheSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := moveCopy(in, filepath.Join(sorted, strings.Repeat("x", 300)+".pdf")); err == nil {
+	if _, _, err := moveCopyTo(t, in, filepath.Join(sorted, strings.Repeat("x", 300)+".pdf")); err == nil {
 		t.Fatal("moveCopy should fail for a name that is too long")
 	}
 	after, err := os.Stat(filepath.Dir(src))
@@ -839,39 +1084,269 @@ func TestOpenMoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := openMoved(path, in, want); err != nil || got != in {
+	if got, err := openMoved(entryAt(t, path), in, want); err != nil || got != in {
 		t.Errorf("the same file: %v, want the open file itself", err)
 	}
 	other := filepath.Join(dir, "other.pdf")
-	writeFile(t, other, "another document")
-	if _, err := openMoved(other, in, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("another file: %v", err)
+	for _, content := range []string{"another document", "DOCUMENT"} {
+		writeFile(t, other, content)
+		if _, err := openMoved(entryAt(t, other), in, want); !errors.Is(err, ErrMoved) || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("another file with %q: %v, want %v", content, err, ErrMoved)
+		}
 	}
-	if got, err := openMoved(filepath.Join(dir, "missing.pdf"), in, want); err != nil || got != in {
+	if got, err := openMoved(entryAt(t, filepath.Join(dir, "missing.pdf")), in, want); err != nil || got != in {
 		t.Errorf("no file: %v, want the open file", err)
 	}
 
-	// What a file system that changes identities on a rename looks like, and also
-	// a replacement with the same content. Edits to either file must not reach the
-	// ingestion.
+	// What a file system that changes identities on a rename looks like, and also a
+	// replacement with the same content. The sorted file is the one to ingest.
 	same := filepath.Join(dir, "same.pdf")
 	writeFile(t, same, "document")
-	got, err := openMoved(same, in, want)
+	got, err := openMoved(entryAt(t, same), in, want)
 	if err != nil {
 		t.Fatalf("a file with the same content: %v", err)
 	}
 	defer func() { _ = got.Close() }()
-	for _, edited := range []string{path, same} {
-		// Open keeps writers out of the first one on Windows.
-		if err := os.WriteFile(edited, []byte("private"), 0644); err != nil && runtime.GOOS != "windows" {
-			t.Fatal(err)
+	gotInfo, err := got.Stat()
+	sameInfo, sameErr := Describe(same)
+	if err := errors.Join(err, sameErr); err != nil || !os.SameFile(gotInfo, sameInfo) {
+		t.Errorf("returned file is not the sorted one (%v)", err)
+	}
+}
+
+// What is ingested is the sorted file: a program that changes any other file must not
+// get that into Paperless-ngx, also not through a file it opened long before. If the
+// copy is changed before the original is removed, the original stays. A change to the
+// original is not lost.
+func TestMoveOpenReturnsTheSortedFile(t *testing.T) {
+	skipOnOverlay(t)
+	const aside = ".aside"
+	replaceSame := func(path string) error {
+		other := filepath.Join(t.TempDir(), "same.pdf")
+		writeFile(t, other, "document")
+		return os.Rename(other, path)
+	}
+	changes := map[string]func(src, sorted string, hidden []string) error{
+		"nothing":        func(_, _ string, _ []string) error { return nil },
+		"change hidden":  func(_, _ string, hidden []string) error { return each(hidden, rewrite) },
+		"replace hidden": func(_, _ string, hidden []string) error { return each(hidden, replaceSame) },
+		"change original": func(src, _ string, hidden []string) error {
+			return each(append(inDir(hidden, filepath.Dir(src)), src), rewrite)
+		},
+		"change sorted":  func(_, sorted string, _ []string) error { return each([]string{sorted}, rewrite) },
+		"replace sorted": func(_, sorted string, _ []string) error { return each([]string{sorted}, replaceSame) },
+		"move sorted": func(_, sorted string, _ []string) error {
+			return each([]string{sorted}, func(path string) error { return os.Rename(path, path+aside) })
+		},
+	}
+	for name, renameFile := range renames {
+		for _, crossDevice := range []bool{false, true} {
+			// It returns the steps.
+			move := func(t *testing.T, change func(src, sorted string, hidden []string) error, changeAt int) (steps []string) {
+				withoutLeases(t)
+				useRename(t, renameFile, crossDevice)
+				src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), filepath.Join(t.TempDir(), "scan.pdf")
+				writeFile(t, src, "document")
+				hourAgo := time.Now().Add(-time.Hour) // file times have a coarse clock
+				if err := os.Chtimes(src, hourAgo, hourAgo); err != nil {
+					t.Fatal(err)
+				}
+				in, err := Open(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = in.Close() }()
+
+				var held []*os.File
+				changedCopy, changedOriginal := false, false
+				defer func() {
+					for _, file := range held {
+						_ = file.Close()
+					}
+				}()
+				atStep = func(at string) {
+					if steps = append(steps, at); len(steps) != changeAt {
+						return
+					}
+					var hidden []string
+					for _, dir := range []string{filepath.Dir(src), filepath.Dir(sorted)} {
+						for _, name := range dirNames(t, dir) {
+							path := filepath.Join(dir, name)
+							if strings.HasPrefix(name, hiddenPrefix) {
+								hidden = append(hidden, path)
+							}
+							// On Windows, an open file keeps the move from being done.
+							if runtime.GOOS != "windows" {
+								if file, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+									held = append(held, file)
+								}
+							}
+						}
+					}
+					before := fileContent(sorted)
+					if err := change(src, sorted, hidden); err != nil && runtime.GOOS != "windows" {
+						t.Fatal(err)
+					}
+					changedOriginal = holds(t, filepath.Dir(src), "DOCument")
+					changedCopy = crossDevice && fileExists(sorted) && fileContent(sorted) != before
+				}
+				path, got, err := MoveOpen(in, sorted, noCheck)
+				atStep = func(string) {}
+				if claimed := slices.Index(steps, "claiming"); changedCopy && (claimed < 0 || changeAt <= claimed) && fileContent(src) != "document" {
+					t.Errorf("MoveOpen = %v, original = %q; want it in place", err, fileContent(src))
+				}
+				if changedOriginal && !holds(t, filepath.Dir(src), "DOCument") && !holds(t, filepath.Dir(sorted), "DOCument") {
+					t.Errorf("MoveOpen = %v, and the change to the original is lost", err)
+				}
+				if err != nil {
+					return steps // nothing is ingested
+				}
+				defer func() { _ = got.Close() }()
+				for _, file := range held {
+					if _, err := file.WriteAt([]byte("HELD"), 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !fileExists(path) {
+					path += aside
+				}
+				if data, err := io.ReadAll(got); err != nil || string(data) != readFile(t, path) {
+					t.Errorf("returned file = %q, %v; want the sorted one, %q", data, err, readFile(t, path))
+				}
+				return steps
+			}
+			steps := move(t, changes["nothing"], 0)
+			for n, step := range steps {
+				for what, change := range changes {
+					// Once it is compared, another file at the name is a later one, as after
+					// the move.
+					if what == "replace sorted" && step != "placed" && step != "opening moved" {
+						continue
+					}
+					// Too late to be noticed without a lease, see ADR-005.
+					if (what == "change original" || what == "change hidden") && step == "compared" {
+						continue
+					}
+					t.Run(fmt.Sprintf("%s/cross-device=%v/%d %s/%s", name, crossDevice, n, step, what), func(t *testing.T) {
+						move(t, change, n+1)
+					})
+				}
+			}
 		}
 	}
-	if data, err := io.ReadAll(got); err != nil || string(data) != "document" {
-		t.Errorf("returned file = %q, %v; want the sorted document", data, err)
+}
+
+// holds reports whether a file in dir has the content.
+func holds(t *testing.T, dir, content string) bool {
+	return slices.ContainsFunc(dirNames(t, dir), func(name string) bool {
+		return fileContent(filepath.Join(dir, name)) == content
+	})
+}
+
+func inDir(paths []string, dir string) (found []string) {
+	for _, path := range paths {
+		if filepath.Dir(path) == dir {
+			found = append(found, path)
+		}
 	}
-	_ = got.Close() // Windows can show a removed file until it is closed
-	if names := dirNames(t, dir); len(names) != 3 {
-		t.Errorf("directory = %v, want no temporary file", names)
+	return found
+}
+
+// each calls do for each of the files that exist.
+func each(paths []string, do func(string) error) error {
+	for _, path := range paths {
+		if fileExists(path) {
+			if err := do(path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// On some network shares, all files look like the same one. Another file that gets the
+// hidden name of the original while that is read must still not be removed with it.
+func TestRemoveOriginalWithoutIdentities(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open file cannot always be replaced")
+	}
+	skipOnOverlay(t)
+	withoutLeases(t)
+	sameIdentity = func(_, _ fs.FileInfo) bool { return true }
+	t.Cleanup(func() { sameIdentity, atStep = os.SameFile, func(string) {} })
+	src := filepath.Join(t.TempDir(), "scan.pdf")
+	writeFile(t, src, "document")
+	replaced := false
+	atStep = func(at string) {
+		if at != "read" || replaced {
+			return
+		}
+		for _, name := range dirNames(t, filepath.Dir(src)) {
+			time.Sleep(20 * time.Millisecond) // change times have a coarse clock
+			replaceKeepingTime(t, filepath.Join(filepath.Dir(src), name), "DOCUMENT")
+			replaced = true
+		}
+	}
+	err := claimAndRemove(entryAt(t, src), sha256.Sum256([]byte("document")))
+	if err == nil || !replaced || fileContent(src) != "DOCUMENT" {
+		t.Errorf("removeOriginal = %v, replaced = %v, file at the source = %q; want the other file there", err, replaced, fileContent(src))
+	}
+}
+
+// Another file that takes the hidden name while the copy is read back must not get the final
+// name, where Paperless-ngx could take it at once. On Windows, only its identity shows it.
+func TestCopyRejectsReplacedHiddenFile(t *testing.T) {
+	withoutLeases(t)
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	replaced := false
+	atStep = func(at string) {
+		if at == "placed" {
+			t.Error("the other file got the final name")
+		}
+		if at != "read" || replaced {
+			return
+		}
+		for _, name := range dirNames(t, dir) {
+			replaceKeepingTime(t, filepath.Join(dir, name), "DOCUMENT")
+			replaced = true
+		}
+	}
+	t.Cleanup(func() { atStep = func(string) {} })
+	if path, _, err := Copy(in, filepath.Join(dir, "scan.pdf")); !errors.Is(err, ErrChanged) || !replaced {
+		t.Errorf("Copy = %q, %v, replaced = %v; want %v", path, err, replaced, ErrChanged)
+	}
+}
+
+// A sorted file with another size is not the document, also where all files look the same.
+func TestMoveKeepsOriginalIfOtherSizeWasPlaced(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an open file cannot always be replaced")
+	}
+	skipOnOverlay(t)
+	withoutLeases(t)
+	sameIdentity = func(_, _ fs.FileInfo) bool { return true }
+	t.Cleanup(func() { sameIdentity, atStep = os.SameFile, func(string) {} })
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	atStep = func(at string) {
+		if at == "placing" {
+			for _, name := range dirNames(t, dir) {
+				replaceKeepingTime(t, filepath.Join(dir, name), "other")
+			}
+		}
+	}
+	if _, _, err := moveCopyTo(t, in, filepath.Join(dir, "scan.pdf")); !errors.Is(err, ErrChanged) || fileContent(src) != "document" {
+		t.Errorf("moveCopy = %v, original = %q; want %v and the original", err, fileContent(src), ErrChanged)
 	}
 }
