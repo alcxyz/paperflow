@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -688,20 +689,20 @@ func (b *blockingIngester) Ingest(file *os.File, name string) error {
 	return b.Ingester.Ingest(file, name)
 }
 
-func TestShutdown_FinishesIngestionThenArchives(t *testing.T) {
+func TestShutdown_FinishesIngestionAndLeavesItForPaperless(t *testing.T) {
 	for _, delay := range []time.Duration{0, time.Millisecond} {
 		t.Run(delay.String(), func(t *testing.T) {
 			tmp := t.TempDir()
 			w := testWatcher(t, tmp)
 			w.settleDelay = delay
-			archiveDir := t.TempDir()
+			archiveDir, ingestDir := t.TempDir(), t.TempDir()
 			archiver, err := ingest.NewArchiver(archiveDir, "1h")
 			if err != nil {
 				t.Fatal(err)
 			}
 			w.archiver = archiver
 			ingester := &blockingIngester{
-				Ingester: &ingest.DirectoryIngester{Dir: t.TempDir(), Archiver: archiver},
+				Ingester: &ingest.DirectoryIngester{Dir: ingestDir, Archiver: archiver},
 				started:  make(chan struct{}),
 				finish:   make(chan struct{}),
 			}
@@ -725,9 +726,11 @@ func TestShutdown_FinishesIngestionThenArchives(t *testing.T) {
 			close(ingester.finish)
 			<-done
 
-			entries, err := os.ReadDir(archiveDir)
-			if err != nil || len(entries) != 1 {
-				t.Errorf("archive = %v, %v; want the ingested file", entries, err)
+			if !exists(filepath.Join(ingestDir, "invoice.pdf")) {
+				t.Error("the file was taken before Paperless could see it")
+			}
+			if entries, err := os.ReadDir(archiveDir); err != nil || len(entries) != 0 {
+				t.Errorf("archive = %v, %v; want nothing", entries, err)
 			}
 		})
 	}
@@ -1046,5 +1049,130 @@ func TestHandle_ProcessesDescribedFile(t *testing.T) {
 	})
 	if !exists(path) {
 		t.Error("another file was moved")
+	}
+}
+
+// A file that looks like the earlier one can take its name at any time. Once its event has
+// arrived, it is only processed after its own delay. The file is the same one here, so that
+// only the event tells them apart.
+func TestHandle_StopsAtNewerEvent(t *testing.T) {
+	for _, step := range []string{"checking the directory", "opening the destination", "closing"} {
+		t.Run(step, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			var err error
+			if w.root, err = fileops.StatDir(dir); err != nil {
+				t.Fatal(err)
+			}
+			w.settleDelay = time.Hour // for the newer event
+			defer w.cancelPending()
+			arrived := make(chan struct{})
+			var once sync.Once
+			at := func(now string) {
+				if now == step || step == "closing" {
+					once.Do(func() {
+						w.scheduleEvent(path)
+						if step == "closing" {
+							w.cancelPending()
+						}
+						close(arrived)
+					})
+				}
+			}
+			statRoot = func(path string) (os.FileInfo, error) {
+				at("checking the directory")
+				return os.Stat(path)
+			}
+			t.Cleanup(func() { statRoot = os.Stat })
+			check := w.organizer.CheckFile
+			w.organizer.CheckFile = func(path string) error {
+				defer at("opening the destination") // it is checked again after that
+				return check(path)
+			}
+
+			seen := describe(path)
+			w.mu.Lock()
+			w.startTimer(path, seen, time.Millisecond)
+			w.mu.Unlock()
+			select {
+			case <-arrived:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the file was not processed up to this step")
+			}
+			w.active.Wait()
+			if !exists(path) {
+				t.Error("the file was moved before its own delay ended")
+			}
+		})
+	}
+}
+
+// Without a delay, only a retry can be pending. It must not keep an event waiting.
+func TestHandle_IgnoresRetryWithoutDelay(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w := testWatcher(t, dir)
+	w.settleDelay = 0
+	w.inUseRetry = time.Hour
+	defer w.cancelPending()
+	w.retryLater(path)
+	w.handleEvent(path)
+	if exists(path) {
+		t.Error("the file was not moved")
+	}
+}
+
+// An event counts from its arrival, however long it takes to describe the file.
+func TestScheduleEvent_CountsBeforeDescribing(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closing: %v", closing), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			w.settleDelay = time.Hour
+			defer w.cancelPending()
+			w.scheduleEvent(path)
+			earlier := w.pending[path]
+			stat = func(path string) (os.FileInfo, error) {
+				if earlier.timer.Stop() {
+					t.Error("the earlier timer still runs")
+				}
+				if err := w.checkSettled(path); err == nil {
+					t.Error("the event does not count yet")
+				}
+				if closing {
+					w.cancelPending()
+				}
+				return fileops.Describe(path)
+			}
+			t.Cleanup(func() { stat = fileops.Describe })
+			w.scheduleEvent(path)
+			if started := w.pending[path].timer != nil; started == closing {
+				t.Errorf("timer started = %v, want %v", started, !closing)
+			}
+		})
+	}
+}
+
+// A timer that ends while the watcher stops must not start work that nothing waits for.
+func TestStartTimer_EndsWithWatcher(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w := testWatcher(t, dir)
+	seen := describe(path)
+	w.mu.Lock()
+	w.startTimer(path, seen, time.Millisecond)
+	time.Sleep(20 * time.Millisecond) // the timer now waits for mu, as cancelPending does
+	w.closed = true
+	w.mu.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	w.active.Wait()
+	if !exists(path) {
+		t.Error("the file was processed after the end")
 	}
 }

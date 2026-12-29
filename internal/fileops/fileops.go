@@ -49,7 +49,8 @@ const leaseWait = 64 * time.Millisecond
 // system, src is copied and then removed. If src changes while it is copied, nothing
 // is moved and the error is ErrChanged.
 //
-// The error is ErrMoved if src names another file by now, or that of check.
+// The error is ErrMoved if src names another file by now, or that of check, which is called
+// at the start and again right before src or its copy gets a name at dst.
 func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path string, err error) {
 	defer reportInUse(&err)
 	from, to, err := openEntries(src, dst, check)
@@ -59,7 +60,8 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path st
 	defer from.dir.close()
 	defer to.dir.close()
 
-	placed, err := placeFile(from, to, func() error { return from.isUnchanged(want) })
+	last := func() error { return check(from.dir.info) }
+	placed, err := placeFile(from, to, func() error { return from.isUnchanged(want) }, last)
 	if err == nil {
 		return placed.path(), nil
 	}
@@ -76,7 +78,7 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path st
 		return "", err
 	}
 	defer func() { _ = in.Close() }()
-	path, moved, err := moveCopy(in, want, nil, from, to, nil)
+	path, moved, err := moveCopy(in, want, nil, from, to, nil, last)
 	if err != nil {
 		return "", err
 	}
@@ -105,9 +107,10 @@ func MoveOpen(in *os.File, want fs.FileInfo, dst string, check CheckDir) (path s
 	defer from.dir.close()
 	defer to.dir.close()
 
-	placed, err := placeFile(from, to, func() error { return from.isUnchanged(want) })
+	last := func() error { return check(from.dir.info) }
+	placed, err := placeFile(from, to, func() error { return from.isUnchanged(want) }, last)
 	if crossDevice(err) {
-		return moveCopy(in, want, nil, from, to, nil)
+		return moveCopy(in, want, nil, from, to, nil, last)
 	}
 	if err != nil {
 		return "", nil, err
@@ -176,6 +179,8 @@ func openWith(e entry, sum Sum) (*os.File, error) {
 // move. Another one can have taken its place since the file was found.
 type CheckDir func(dir fs.FileInfo) error
 
+func noLastCheck() error { return nil }
+
 // Describe describes the file at path, including the identity that os.SameFile
 // compares. On Windows, os.Lstat leaves reading the identity to the first
 // comparison, by which time another file can have the same name.
@@ -236,8 +241,9 @@ func withIdentity(path string, info fs.FileInfo, err error) (fs.FileInfo, error)
 // The error is ErrMoved if in is another file than want describes, and ErrChanged if it was
 // changed since.
 //
+// It calls last right before the copy gets its final name, and ends with an error of that.
 // If taken is not nil, it is the original, which was claimed already and is at src.
-func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *claimed) (string, *os.File, error) {
+func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *claimed, last func() error) (string, *os.File, error) {
 	block, err := blockWriters(in)
 	if err != nil {
 		return "", nil, err
@@ -283,7 +289,7 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 		err = block.check()
 	}
 	if err == nil {
-		err = copied.place(dst)
+		err = copied.place(dst, last)
 	}
 	if err != nil {
 		copied.discard()
@@ -367,7 +373,7 @@ func Copy(in *os.File, dst string) (string, Ref, error) {
 		return "", Ref{}, err
 	}
 	defer copied.release()
-	if err := copied.place(entry{dir, filepath.Base(dst)}); err != nil {
+	if err := copied.place(entry{dir, filepath.Base(dst)}, noLastCheck); err != nil {
 		copied.discard()
 		return "", Ref{}, err
 	}
@@ -440,7 +446,7 @@ func MoveRef(src string, ref Ref, dst string) (path string, err error) {
 	if sameVolume(from.dir, to.dir) {
 		return moveClaimed(in, ref, from, to)
 	}
-	path, moved, err := moveCopy(in, info, &ref, from, to, nil)
+	path, moved, err := moveCopy(in, info, &ref, from, to, nil, noLastCheck)
 	if err != nil {
 		return "", err
 	}
@@ -495,7 +501,7 @@ func (c *claimed) move(want fs.FileInfo, ref Ref, dst entry) (string, error) {
 			return "", err
 		}
 	}
-	placed, err := placeFile(c.at, dst, func() error { return c.at.is(c.info) })
+	placed, err := placeFile(c.at, dst, func() error { return c.at.is(c.info) }, noLastCheck)
 	if err == nil {
 		return placed.path(), nil
 	}
@@ -504,7 +510,7 @@ func (c *claimed) move(want fs.FileInfo, ref Ref, dst entry) (string, error) {
 	}
 	// For example two mounts of one file system. The file is copied from its hidden name:
 	// Paperless-ngx would ingest it again if it got the earlier one back.
-	path, moved, err := moveCopy(c.file, c.info, &ref, c.at, dst, c)
+	path, moved, err := moveCopy(c.file, c.info, &ref, c.at, dst, c, noLastCheck)
 	if err != nil {
 		return "", err
 	}
@@ -685,7 +691,7 @@ type claimed struct {
 func claim(src entry) (*claimed, error) {
 	for range maxAttempts {
 		taken := &claimed{at: entry{src.dir, hiddenName()}, from: src}
-		err := rename(src, taken.at)
+		err := rename(src, taken.at, noLastCheck)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
@@ -742,7 +748,7 @@ func (c *claimed) close() {
 // that has replaced it at the hidden name stays there, because it must not be taken for a
 // document.
 func (c *claimed) putBack() error {
-	_, err := placeFile(c.at, c.from, func() error { return c.at.is(c.info) })
+	_, err := placeFile(c.at, c.from, func() error { return c.at.is(c.info) }, noLastCheck)
 	return err
 }
 
@@ -897,8 +903,8 @@ func (c *tempCopy) release() { c.block.release() }
 func (c *tempCopy) discard() { c.at.discard(c.file) }
 
 // place gives the copy its final name. The error is ErrChanged if it does not have the
-// content of the document right before that.
-func (c *tempCopy) place(dst entry) error {
+// content of the document right before that, or that of last, see placeFile.
+func (c *tempCopy) place(dst entry, last func() error) error {
 	placed, err := placeFile(c.at, dst, func() (err error) {
 		// Described first, so that checkPlaced notices any change after the check.
 		if c.info, err = c.at.lstat(); err != nil {
@@ -919,7 +925,7 @@ func (c *tempCopy) place(dst entry) error {
 			return err
 		}
 		return c.block.check()
-	})
+	}, last)
 	if err == nil {
 		c.at = placed
 	}
@@ -1067,9 +1073,10 @@ var ErrChanged = errors.New("changed while it was copied")
 
 // placeFile renames src to the first name derived from dst that does not exist and
 // returns that name. A rename keeps Paperless-ngx's inotify consumer informed
-// (IN_MOVED_TO), unlike a hard link. It calls check right before the rename, and does
-// not rename src if that returns an error.
-func placeFile(src, dst entry, check func() error) (entry, error) {
+// (IN_MOVED_TO), unlike a hard link. It calls check before the rename, and does
+// not rename src if that returns an error. The same goes for last, which must be quick:
+// only the rename itself comes after it, and an empty file can already have the name.
+func placeFile(src, dst entry, check, last func() error) (entry, error) {
 	placeMu.Lock()
 	defer placeMu.Unlock()
 
@@ -1085,7 +1092,7 @@ func placeFile(src, dst entry, check func() error) (entry, error) {
 			return entry{}, err
 		}
 		atStep("placing")
-		err := rename(src, free)
+		err := rename(src, free, last)
 		if errors.Is(err, fs.ErrExist) {
 			continue // created meanwhile
 		}

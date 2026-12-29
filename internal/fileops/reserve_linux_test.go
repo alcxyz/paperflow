@@ -45,7 +45,7 @@ func TestRenameCheckedTakesTheName(t *testing.T) {
 			t.Errorf("another program can create the file right before the rename: %v", err)
 		}
 	}
-	if err := renameChecked(entryAt(t, src), entryAt(t, dst)); err != nil || !reached {
+	if err := renameChecked(entryAt(t, src), entryAt(t, dst), noLastCheck); err != nil || !reached {
 		t.Fatalf("renameChecked = %v, reached = %v", err, reached)
 	}
 	if readFile(t, dst) != "document" || fileExists(src) {
@@ -90,7 +90,7 @@ func TestRenameCheckedCleansUp(t *testing.T) {
 					}
 				}
 			}
-			if err := renameChecked(entryAt(t, src), entryAt(t, dst)); !errors.Is(err, fs.ErrNotExist) {
+			if err := renameChecked(entryAt(t, src), entryAt(t, dst), noLastCheck); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("renameChecked = %v, want %v", err, fs.ErrNotExist)
 			}
 			if got := strings.Join(dirNames(t, dir), " "); (got != "") != (content != "") || fileContent(dst) != content {
@@ -115,7 +115,7 @@ func TestRenameTakesTheNameOnSMB(t *testing.T) {
 		}
 		taken := false
 		atStep = func(at string) { taken = taken || at == "renaming" && fileExists(dst) }
-		if err := renameNew(from, to); err != nil || !taken || readFile(t, dst) != "document" {
+		if err := renameNew(from, to, noLastCheck); err != nil || !taken || readFile(t, dst) != "document" {
 			t.Errorf("renameNew = %v, name taken first = %v, want the document there", err, taken)
 		}
 	}
@@ -136,7 +136,7 @@ func TestRenameCheckedToOtherFileSystem(t *testing.T) {
 	}
 	atStep = func(at string) { t.Errorf("a rename was tried: %q", at) }
 	t.Cleanup(func() { atStep = func(string) {} })
-	if err := renameChecked(from, to); !crossDevice(err) || len(dirNames(t, dir)) != 0 {
+	if err := renameChecked(from, to, noLastCheck); !crossDevice(err) || len(dirNames(t, dir)) != 0 {
 		t.Errorf("renameChecked = %v, files = %v; want %v and none", err, dirNames(t, dir), syscall.EXDEV)
 	}
 }
@@ -154,7 +154,7 @@ func TestRenameCheckedTriesOnce(t *testing.T) {
 			calls++
 			return refusal
 		}
-		err := renameChecked(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")))
+		err := renameChecked(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")), noLastCheck)
 		if err == nil || errors.Is(err, fs.ErrExist) || calls != 1 || !fileExists(src) || len(dirNames(t, dir)) != 0 {
 			t.Errorf("%v: renameChecked = %v after %d renames, files = %v; want an error, one rename and only the original", refusal, err, calls, dirNames(t, dir))
 		}
@@ -168,10 +168,10 @@ func TestRenameCheckedMovesDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, dst, "document")
-	if err := renameChecked(entryAt(t, src), entryAt(t, dst)); !errors.Is(err, fs.ErrExist) {
+	if err := renameChecked(entryAt(t, src), entryAt(t, dst), noLastCheck); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("over a file: %v, want %v", err, fs.ErrExist)
 	}
-	if err := errors.Join(os.Remove(dst), renameChecked(entryAt(t, src), entryAt(t, dst))); err != nil || fileExists(src) {
+	if err := errors.Join(os.Remove(dst), renameChecked(entryAt(t, src), entryAt(t, dst), noLastCheck)); err != nil || fileExists(src) {
 		t.Errorf("to a free name: %v", err)
 	}
 }

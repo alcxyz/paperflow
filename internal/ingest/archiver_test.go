@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,29 @@ func TestNewArchiver_InvalidDuration(t *testing.T) {
 	}
 }
 
+// waitArchived waits until dir has want archived files.
+func waitArchived(t *testing.T, dir string, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		got := 0
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), ".") {
+				got++
+			}
+		}
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d files were archived, want %d", got, want)
+		}
+	}
+}
+
 func TestArchiver_ScheduleAndWait(t *testing.T) {
 	tmp := t.TempDir()
 	ingestDir := filepath.Join(tmp, "ingest")
@@ -51,14 +75,7 @@ func TestArchiver_ScheduleAndWait(t *testing.T) {
 	schedule(t, a, ingestFile)
 
 	// Wait for the timer to fire and the file to be moved.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if entries, err := os.ReadDir(archiveDir); err == nil && len(entries) == 1 && !strings.HasPrefix(entries[0].Name(), ".") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the file was not archived")
-		}
-	}
+	waitArchived(t, archiveDir, 1)
 
 	// File should be gone from ingest dir.
 	if _, err := os.Stat(ingestFile); !os.IsNotExist(err) {
@@ -88,7 +105,8 @@ func TestArchiver_ScheduleAndWait(t *testing.T) {
 	}
 }
 
-func TestArchiver_CloseFlushesImmediately(t *testing.T) {
+// Paperless may not have seen the file yet, and never finds it in the archive.
+func TestArchiver_CloseLeavesPendingFiles(t *testing.T) {
 	tmp := t.TempDir()
 	ingestDir := filepath.Join(tmp, "ingest")
 	archiveDir := filepath.Join(tmp, "archive")
@@ -109,17 +127,11 @@ func TestArchiver_CloseFlushesImmediately(t *testing.T) {
 	schedule(t, a, ingestFile)
 	a.Close()
 
-	// File should be archived immediately.
-	if _, err := os.Stat(ingestFile); !os.IsNotExist(err) {
-		t.Error("file should have been archived on Close")
+	if data, err := os.ReadFile(ingestFile); err != nil || string(data) != "data" {
+		t.Errorf("file in the ingest directory = %q, %v, want it unchanged", data, err)
 	}
-
-	entries, err := os.ReadDir(archiveDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 archived file, got %d", len(entries))
+	if entries, _ := os.ReadDir(archiveDir); len(entries) != 0 {
+		t.Errorf("archive = %v, want nothing", entries)
 	}
 }
 
@@ -161,7 +173,7 @@ func TestArchiver_MultipleFiles(t *testing.T) {
 		}
 	}
 
-	a, err := NewArchiver(archiveDir, "1h")
+	a, err := NewArchiver(archiveDir, "50ms")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,15 +182,7 @@ func TestArchiver_MultipleFiles(t *testing.T) {
 		schedule(t, a, filepath.Join(ingestDir, f))
 	}
 
-	a.Close()
-
-	entries, err := os.ReadDir(archiveDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 3 {
-		t.Fatalf("expected 3 archived files, got %d", len(entries))
-	}
+	waitArchived(t, archiveDir, len(files))
 }
 
 func TestArchiver_CloseWaitsForRunningArchival(t *testing.T) {
@@ -269,28 +273,44 @@ func TestArchiver_RetryKeepsTheDelay(t *testing.T) {
 	}
 }
 
-// Closing tries once more, and starts no timer that would outlive it.
+// Closing starts no timer that would outlive it, and does not try again before the time.
 func TestArchiver_CloseEndsRetries(t *testing.T) {
-	tmp := t.TempDir()
-	ingestFile := filepath.Join(tmp, "invoice.pdf")
-	if err := os.WriteFile(ingestFile, []byte("data"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	a, err := NewArchiver(filepath.Join(tmp, "archive"), "1h")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.retry = time.Millisecond
-	var moves atomic.Int32
-	a.move = func(string, fileops.Ref, string) (string, error) {
-		moves.Add(1)
-		return "", fileops.ErrInUse
-	}
-	schedule(t, a, ingestFile)
-	a.Close()
-	time.Sleep(50 * time.Millisecond)
-	if got := moves.Load(); got != 1 {
-		t.Errorf("moves = %d, want 1", got)
+	for _, during := range []bool{false, true} { // close while waiting to try again, or during an attempt
+		t.Run(fmt.Sprintf("during an attempt: %v", during), func(t *testing.T) {
+			ingestFile := filepath.Join(t.TempDir(), "invoice.pdf")
+			if err := os.WriteFile(ingestFile, []byte("data"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			a, err := NewArchiver(t.TempDir(), "0s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.retry = 50 * time.Millisecond
+			started, finish := make(chan struct{}, 10), make(chan struct{})
+			var moves atomic.Int32
+			a.move = func(string, fileops.Ref, string) (string, error) {
+				moves.Add(1)
+				started <- struct{}{}
+				<-finish
+				return "", fileops.ErrInUse
+			}
+			schedule(t, a, ingestFile)
+			<-started
+			if during {
+				time.AfterFunc(20*time.Millisecond, func() { close(finish) })
+			} else {
+				close(finish)
+				a.active.Wait()
+			}
+			a.Close()
+			time.Sleep(100 * time.Millisecond)
+			if got := moves.Load(); got != 1 {
+				t.Errorf("moves = %d, want 1", got)
+			}
+			if _, err := os.Stat(ingestFile); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -351,15 +371,14 @@ func TestArchiver_ArchivesOnlyTheDocument(t *testing.T) {
 			if err := os.WriteFile(src, []byte("document"), 0644); err != nil {
 				t.Fatal(err)
 			}
-			ingester := &DirectoryIngester{Dir: ingestDir, Archiver: a}
-			if err := ingester.Ingest(openFile(t, src), "scan.pdf"); err != nil {
+			path, ref, err := IngestDirectory(openFile(t, src), "scan.pdf", ingestDir)
+			if err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(ingestDir, "scan.pdf")
 			if err := tt.change(path); err != nil {
 				t.Fatal(err)
 			}
-			a.Close()
+			a.archiveFile(path, ref)
 			if _, err := os.Stat(path); os.IsNotExist(err) != tt.archived {
 				t.Errorf("file in the ingest directory: %v, want archived = %v", err, tt.archived)
 			}

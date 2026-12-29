@@ -30,6 +30,7 @@ var retryDelay = 5 * time.Second
 var (
 	statRoot = os.Stat
 	lstat    = (*os.Root).Lstat
+	stat     = fileops.Describe
 	named    = func() {}     // called between reading the names of files and examining them
 	listed   = func() {}     // called between listing the directory and watching it
 	watching = func(bool) {} // called right before (true) and after the watch is added
@@ -80,8 +81,17 @@ type Watcher struct {
 }
 
 type pendingEvent struct {
-	timer *time.Timer
+	timer *time.Timer // nil until the file has been described
 }
+
+func (p *pendingEvent) stop() {
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+}
+
+// errSuperseded reports that a file has a newer event than the one it is processed for.
+var errSuperseded = errors.New("a newer event has arrived")
 
 // NewWatcher creates a Watcher with the given config.
 func NewWatcher(cfg *config.Config) (*Watcher, error) {
@@ -120,6 +130,7 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		placed:            make(map[string]fs.FileInfo),
 	}
 	w.organizer.CheckDir = w.checkDir
+	w.organizer.CheckFile = w.checkSettled
 	return w, nil
 }
 
@@ -295,7 +306,7 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 }
 
 // shutdown drops files that are still settling, waits for those being
-// processed, and then flushes the archive and notifications they add to.
+// processed, and then ends archiving and sends the notifications they add to.
 func (w *Watcher) shutdown() {
 	w.cancelPending()
 	w.active.Wait()
@@ -412,13 +423,35 @@ func (w *Watcher) scheduleEvent(path string) {
 		return
 	}
 
+	// Describing the file can take long. The event counts from now on.
+	next := &pendingEvent{}
+	w.mu.Lock()
+	if pending, ok := w.pending[path]; ok {
+		pending.stop()
+	}
+	w.pending[path] = next
+	w.mu.Unlock()
+
 	seen := describe(path)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if pending, ok := w.pending[path]; ok {
-		pending.timer.Stop()
+	if !w.closed {
+		w.startTimer(path, seen, w.settleDelay)
 	}
-	w.startTimer(path, seen, w.settleDelay)
+}
+
+// checkSettled returns errSuperseded if a newer event has started the delay for path again.
+// What is there now can be another file that looks the same, and is processed after that.
+func (w *Watcher) checkSettled(path string) error {
+	if w.settleDelay == 0 {
+		return nil // only a retry can be pending, which an event does not wait for
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.pending[path]; ok {
+		return errSuperseded
+	}
+	return nil
 }
 
 // retryLater schedules path again after another program kept it from being
@@ -438,7 +471,7 @@ func (w *Watcher) retryAfter(path string, delay time.Duration) {
 
 // describe returns nil if there is no description of the file.
 func describe(path string) fs.FileInfo {
-	info, err := fileops.Describe(path)
+	info, err := stat(path)
 	if err != nil {
 		return nil
 	}
@@ -452,7 +485,7 @@ func (w *Watcher) startTimer(path string, seen fs.FileInfo, delay time.Duration)
 	pending := &pendingEvent{}
 	pending.timer = time.AfterFunc(delay, func() {
 		w.mu.Lock()
-		if w.pending[path] != pending {
+		if w.closed || w.pending[path] != pending {
 			w.mu.Unlock()
 			return
 		}
@@ -473,9 +506,8 @@ func (w *Watcher) cancelPending() {
 	defer w.mu.Unlock()
 
 	w.closed = true
-	for path, pending := range w.pending {
-		pending.timer.Stop()
-		delete(w.pending, path)
+	for _, pending := range w.pending {
+		pending.stop() // and stays, for checkSettled
 	}
 }
 
@@ -548,6 +580,10 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 	}
 
 	result, err := w.organizer.ProcessDescribed(path, info)
+	if errors.Is(err, errSuperseded) {
+		log.Printf("%s has a new event, waiting until it settles", filename)
+		return
+	}
 	if errors.Is(err, fileops.ErrInUse) {
 		log.Printf("%s is in use by another program, trying again in %s", filename, w.inUseRetry)
 		w.retryLater(path)

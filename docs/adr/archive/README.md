@@ -16,3 +16,4 @@ archived number.
 | [ADR-010 history](ADR-010-startup-auth-with-retry-history.md) | Fail-fast API auth with retry and backoff | History of [ADR-010](../ADR-010-startup-auth-with-retry.md) |
 | [ADR-011](ADR-011-git-derived-version.md) | Version derived from git, no manual bumping | Superseded by [ADR-012](../ADR-012-version-file-auto-tag.md) |
 | [ADR-012 history](ADR-012-version-file-auto-tag-history.md) | VERSION file with CI auto-tagging | History of [ADR-012](../ADR-012-version-file-auto-tag.md) |
+| [ADR-014 history](ADR-014-ingest-archive-history.md) | Archive ingested files from consume directory | History of [ADR-014](../ADR-014-ingest-archive.md) |

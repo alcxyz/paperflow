@@ -35,7 +35,6 @@ type Archiver struct {
 
 // archival is a document that waits for its delay.
 type archival struct {
-	ref   fileops.Ref
 	timer *time.Timer
 }
 
@@ -77,7 +76,7 @@ func (a *Archiver) Schedule(ingestPath string, ref fileops.Ref) {
 
 // startTimer archives the file after delay. The caller holds mu.
 func (a *Archiver) startTimer(ingestPath string, ref fileops.Ref, delay time.Duration) {
-	next := &archival{ref: ref}
+	next := &archival{}
 	next.timer = time.AfterFunc(delay, func() {
 		a.mu.Lock()
 		if a.pending[ingestPath] != next {
@@ -106,8 +105,9 @@ func (a *Archiver) retryLater(ingestPath string, ref fileops.Ref) bool {
 	return true
 }
 
-// Close archives all pending files immediately and waits for archiving that is
-// already running (for graceful shutdown). Nothing may be scheduled after it.
+// Close waits for archiving that is already running (for graceful shutdown). Files whose
+// delay has not ended stay in the ingest directory: Paperless may not have seen them yet,
+// and would never ingest them from the archive. Nothing may be scheduled after it.
 func (a *Archiver) Close() {
 	if a == nil {
 		return
@@ -121,7 +121,9 @@ func (a *Archiver) Close() {
 
 	for path, next := range pending {
 		next.timer.Stop()
-		a.archiveFile(path, next.ref)
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			log.Printf("archive: leaving %s for Paperless, because paperflow stops before it is archived", path)
+		}
 	}
 	a.active.Wait()
 }

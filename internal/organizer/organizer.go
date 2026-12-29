@@ -38,12 +38,20 @@ type Organizer struct {
 	// CheckDir is called before a file is moved, see fileops.CheckDir. It must
 	// not be nil.
 	CheckDir fileops.CheckDir
+	// CheckFile is called with the path of a file whenever CheckDir is, the last time right
+	// before the file is moved. It must not be nil.
+	CheckFile func(path string) error
 }
 
 // NewOrganizer creates an Organizer with the given config.
 // The ingester is nil when ingestion is disabled.
 func NewOrganizer(cfg *config.Config, ingester ingest.Ingester) *Organizer {
-	return &Organizer{config: cfg, ingester: ingester, CheckDir: func(os.FileInfo) error { return nil }}
+	return &Organizer{
+		config:    cfg,
+		ingester:  ingester,
+		CheckDir:  func(os.FileInfo) error { return nil },
+		CheckFile: func(string) error { return nil },
+	}
 }
 
 // ProcessFile sorts a file into the appropriate bucket/year/month directory
@@ -110,10 +118,17 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 		}
 	}
 
+	check := func(dir fs.FileInfo) error {
+		if err := o.CheckDir(dir); err != nil {
+			return err
+		}
+		return o.CheckFile(path)
+	}
+
 	// On a name collision, Move appends a timestamp suffix.
 	var sorted *os.File
 	if file != nil {
-		destPath, sorted, err = fileops.MoveOpen(file, info, destPath, o.CheckDir)
+		destPath, sorted, err = fileops.MoveOpen(file, info, destPath, check)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
 			if sorted != file {
@@ -121,7 +136,7 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 			}
 		}
 	} else {
-		destPath, err = fileops.MoveFile(path, info, destPath, o.CheckDir)
+		destPath, err = fileops.MoveFile(path, info, destPath, check)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("moving %s to %s: %w", path, destDir, err)

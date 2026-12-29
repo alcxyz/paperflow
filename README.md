@@ -284,11 +284,11 @@ Prints the version (also available as `--version` or `-v`).
 
 ## Directory ingestion
 
-Directory ingestion copies the permission bits of the source file. On Windows, only
-the read-only attribute is copied. Who can read the copy also depends on the consume
-directory and its file system, for example through inherited access rights, its
-group or the user mapping of a network share, and can include people who cannot read
-the source file. The same applies to files sorted to another file system or drive.
+Directory ingestion copies the permission bits of the source file, and always lets the
+owner of the copy read it. On Windows, only the read-only attribute is copied. Who can
+read the copy also depends on the consume directory and its file system, for example
+through inherited access rights, its group or the user mapping of a network share, and
+can include people who cannot read the source file. The same applies to files sorted to another file system or drive.
 
 The Paperless-ngx consume process must have access to those files, for example
 by running as the same user. Configure API ingestion explicitly as the alternative when a shared
@@ -302,6 +302,13 @@ and FAT/exFAT mounts that reject chmod.
 Paperflow must be allowed to read the directories that it moves or copies files
 into, not only to write to them.
 
+## Moving to another disk
+
+If a sorted folder is on another disk or a network share than the watch directory, paperflow copies the file, compares the copy and then removes the original. Two risks remain, and [ADR-005](https://github.com/alcxyz/paperflow/blob/main/docs/adr/ADR-005-cross-device-move-fallback.md) has the details:
+
+- On FAT, exFAT, some network shares and in-memory folders, a change that another program makes to a file at the very moment it is moved can be lost. A longer `settle_delay` makes this less likely.
+- Some drives and shares cannot confirm that a file is stored. If one of them fails right after the move, the document can be lost.
+
 ## Ingest archive (directory mode)
 
 When using directory-mode ingestion, Paperless-ngx may re-ingest files from its consume directory after a restart. To prevent this, paperflow can automatically move files from the consume directory to a separate archive after a configurable delay:
@@ -312,6 +319,8 @@ ingest_archive_after = "5m"
 ```
 
 After copying a file to the consume directory, paperflow waits for the configured delay (giving Paperless time to pick it up), then moves the file to the archive directory with a timestamp prefix (e.g. `20260421-164532_invoice.pdf`). If Paperless already consumed and deleted the file, the archiver silently skips it.
+
+If paperflow stops before the delay ends, the file stays in the consume directory, because Paperless may not have seen it yet. paperflow does not archive it later. If it is still there once Paperless has ingested it, move it to the archive yourself.
 
 This is disabled by default. The archive also serves as an audit trail of what was sent to Paperless — files can be manually re-ingested from the archive if needed.
 

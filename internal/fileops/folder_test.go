@@ -64,10 +64,10 @@ func isDir(root fs.FileInfo) CheckDir {
 
 // useRename makes moves use renameFile. If crossDevice is set, only files of
 // paperflow itself can be renamed, as if the destination were on another file system.
-func useRename(t *testing.T, renameFile func(src, dst entry) error, crossDevice bool) {
+func useRename(t *testing.T, renameFile func(src, dst entry, last func() error) error, crossDevice bool) {
 	t.Cleanup(func() { atStep, rename, sameVolume = func(string) {}, renameNew, onSameVolume })
 	sameVolume = func(a, b *folder) bool { return !crossDevice && onSameVolume(a, b) }
-	rename = func(src, dst entry) error {
+	rename = func(src, dst entry, last func() error) error {
 		if crossDevice && src.dir != dst.dir {
 			if runtime.GOOS == "windows" {
 				return syscall.Errno(17)
@@ -77,9 +77,9 @@ func useRename(t *testing.T, renameFile func(src, dst entry) error, crossDevice 
 		if crossDevice && !canStoreOpen {
 			// The open copy must show a new identity too there, which renameWithNewIdentity
 			// cannot do: it makes another file.
-			return renameNew(src, dst)
+			return renameNew(src, dst, last)
 		}
-		return renameFile(src, dst)
+		return renameFile(src, dst, last)
 	}
 }
 

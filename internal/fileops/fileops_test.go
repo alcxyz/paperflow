@@ -328,9 +328,9 @@ func TestMoveCopiesOnlyTheDescribedFile(t *testing.T) {
 					t.Error("a copy was started")
 				}
 			}
-			rename = func(_, _ entry) error { return syscall.EXDEV }
+			rename = func(_, _ entry, _ func() error) error { return syscall.EXDEV }
 			if runtime.GOOS == "windows" {
-				rename = func(_, _ entry) error { return syscall.Errno(17) }
+				rename = func(_, _ entry, _ func() error) error { return syscall.Errno(17) }
 			}
 			t.Cleanup(func() { atStep, rename = func(string) {}, renameNew })
 			if _, err := Move(src, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, ErrMoved) {
@@ -378,7 +378,7 @@ func TestMoveOpenDoesNotCopyAfterOtherErrors(t *testing.T) {
 func TestRenameNew(t *testing.T) {
 	for name, renameFile := range renames {
 		t.Run(name, func(t *testing.T) {
-			rename := func(src, dst string) error { return renameFile(entryAt(t, src), entryAt(t, dst)) }
+			rename := func(src, dst string) error { return renameFile(entryAt(t, src), entryAt(t, dst), noLastCheck) }
 			dir := t.TempDir()
 			src, dst := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 			writeFile(t, src, "a")
@@ -401,15 +401,15 @@ func TestRenameNew(t *testing.T) {
 }
 
 // renameWithNewIdentity is a rename on a file system that changes the identity.
-func renameWithNewIdentity(src, dst entry) error {
-	if err := renameNew(src, dst); err != nil {
+func renameWithNewIdentity(src, dst entry, last func() error) error {
+	if err := renameNew(src, dst, last); err != nil {
 		return err
 	}
 	if info, err := dst.lstat(); err != nil || !info.Mode().IsRegular() {
 		return err
 	}
 	old := entry{dst.dir, dst.name + ".old"}
-	if err := renameNew(dst, old); err != nil {
+	if err := renameNew(dst, old, noLastCheck); err != nil {
 		return err
 	}
 	data, err := dst.dir.root.ReadFile(old.name)
@@ -690,7 +690,7 @@ func entryAt(t *testing.T, path string) entry {
 
 func moveCopyTo(t *testing.T, in *os.File, dst string) (string, *os.File, error) {
 	t.Helper()
-	return moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil)
+	return moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil, noLastCheck)
 }
 
 func statOpen(t *testing.T, file *os.File) fs.FileInfo {
@@ -1508,9 +1508,9 @@ func TestMoveToOtherFileSystemKeepsDescription(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rename = func(from, to entry) error {
+			rename = func(from, to entry, last func() error) error {
 				if from.dir.path == to.dir.path {
-					return renameNew(from, to)
+					return renameNew(from, to, last)
 				}
 				if runtime.GOOS == "windows" {
 					// The open file cannot be written to.
@@ -1597,4 +1597,73 @@ func TestMoveOpenRejectsOtherOpenFile(t *testing.T) {
 	if _, _, err := MoveOpen(in, want, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || !fileExists(src) {
 		t.Errorf("MoveOpen = %v, want %v and the file in place", err, ErrMoved)
 	}
+}
+
+// What check looks at can change at any time during a move, for example while another move
+// or a slow disk keeps it waiting. Until the document has its name at the destination, that
+// ends the move, and nothing stays there.
+func TestMoveChecksUntilPlaced(t *testing.T) {
+	skipOnOverlay(t)
+	errLate := errors.New("synthetic change")
+	for name, renameFile := range renames {
+		for _, crossDevice := range []bool{false, true} {
+			for _, open := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, cross-device: %v, open: %v", name, crossDevice, open), func(t *testing.T) {
+					useRename(t, renameFile, crossDevice)
+					refused := 0
+					for changeAt, late := 1, true; late; changeAt++ {
+						src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+						dst := filepath.Join(dir, "scan.pdf")
+						writeFile(t, src, "document")
+						want := statPath(t, src)
+						steps, placed := 0, false
+						late = false
+						atStep = func(string) {
+							if steps++; steps == changeAt {
+								info, err := os.Lstat(dst)
+								late, placed = true, err == nil && info.Size() != 0
+							}
+						}
+						check := func(fs.FileInfo) error {
+							if late {
+								return errLate
+							}
+							return nil
+						}
+						err := moveChecked(t, src, want, dst, check, open)
+						atStep = func(string) {}
+						if late && !placed {
+							refused++
+							if names := dirNames(t, dir); !errors.Is(err, errLate) || !fileExists(src) || len(names) != 0 {
+								t.Fatalf("step %d: move = %v, destination = %v; want %v and only the original", changeAt, err, names, errLate)
+							}
+						} else if err != nil {
+							t.Fatalf("step %d: %v, want the move to end", changeAt, err)
+						}
+					}
+					if refused < 4 {
+						t.Errorf("only %d steps before the document was placed", refused)
+					}
+				})
+			}
+		}
+	}
+}
+
+func moveChecked(t *testing.T, src string, want fs.FileInfo, dst string, check CheckDir, open bool) error {
+	t.Helper()
+	if !open {
+		_, err := MoveFile(src, want, dst, check)
+		return err
+	}
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	_, sorted, err := MoveOpen(in, want, dst, check)
+	if err == nil {
+		_ = sorted.Close()
+	}
+	return err
 }

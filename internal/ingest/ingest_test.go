@@ -43,7 +43,7 @@ func TestDirectoryIngester_SchedulesArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	archiveDir := filepath.Join(tmp, "archive")
-	archiver, err := NewArchiver(archiveDir, "1h")
+	archiver, err := NewArchiver(archiveDir, "1ms")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,14 +53,7 @@ func TestDirectoryIngester_SchedulesArchive(t *testing.T) {
 		t.Fatalf("Ingest: %v", err)
 	}
 
-	archiver.Close() // flushes the pending archive
-	entries, err := os.ReadDir(archiveDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Errorf("archive has %d entries, want 1", len(entries))
-	}
+	waitArchived(t, archiveDir, 1)
 }
 
 func TestDirectoryIngester_NilArchiver(t *testing.T) {
