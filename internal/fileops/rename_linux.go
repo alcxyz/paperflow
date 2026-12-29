@@ -9,6 +9,10 @@ import (
 
 // renameNew renames src to dst. The error is fs.ErrExist if dst exists.
 func renameNew(src, dst entry) error {
+	// The SMB client only looks itself, and then has the server replace any file.
+	if fsType, err := fileSystem(dst.dir.self); err != nil || isSMB(fsType) {
+		return renameChecked(src, dst)
+	}
 	for {
 		err := unix.Renameat2(int(src.dir.self.Fd()), src.name, int(dst.dir.self.Fd()), dst.name, unix.RENAME_NOREPLACE)
 		switch {

@@ -275,8 +275,8 @@ func testChangedCopy(t *testing.T, placed func(path string) error) {
 		atStep = func(string) {}
 		_ = syscall.Munmap(data)
 	})
-	if _, _, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, ErrChanged) || fileContent(src) != "document" {
-		t.Errorf("move = %v, original = %q; want %v and the document", err, fileContent(src), ErrChanged)
+	if _, _, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, ErrPlaced) || fileContent(src) != "document" {
+		t.Errorf("move = %v, original = %q; want %v and the document", err, fileContent(src), ErrPlaced)
 	}
 }
 
@@ -457,7 +457,7 @@ func TestMoveKeepsWritersFromTheCopy(t *testing.T) {
 			_, moved, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf"))
 			if err == nil {
 				_ = moved.Close()
-			} else if !errors.Is(err, ErrChanged) {
+			} else if !errors.Is(err, ErrChanged) && !errors.Is(err, ErrPlaced) {
 				t.Error(err)
 			}
 			if err := <-written; err != nil {
@@ -586,7 +586,7 @@ func TestMoveCopyDiscardsMixedCopies(t *testing.T) {
 				t.Errorf("a mix of versions %d and %d was sorted", got[0], got[size-1])
 			}
 			_ = moved.Close()
-		} else if !errors.Is(err, ErrChanged) {
+		} else if !errors.Is(err, ErrChanged) && !errors.Is(err, ErrPlaced) {
 			t.Fatal(err)
 		}
 		_ = in.Close()
@@ -671,4 +671,44 @@ func requireLease(t *testing.T, file *os.File) {
 		t.Skip("leases unavailable")
 	}
 	block.release()
+}
+
+// skipOnTmpfs skips a test on tmpfs, which never writes pages out, so that only the first
+// change to a mapped page sets the file times.
+func skipOnTmpfs(t *testing.T, dir string) {
+	t.Helper()
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Type == 0x01021994 { // TMPFS_MAGIC
+		t.Skip("tmpfs does not show this")
+	}
+}
+
+// A process that was being started when the copy was closed for writing has it open for a
+// moment too. That is no other program that changes it.
+func TestCopyWaitsForStartingProcess(t *testing.T) {
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	requireLease(t, in)
+	atStep = func(at string) {
+		if at != "written" {
+			return
+		}
+		held, err := os.OpenFile(filepath.Join(dir, dirNames(t, dir)[0]), os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(10*time.Millisecond, func() { _ = held.Close() })
+	}
+	t.Cleanup(func() { atStep = func(string) {} })
+	if path, _, err := Copy(in, filepath.Join(dir, "scan.pdf")); err != nil || readFile(t, path) != "document" {
+		t.Errorf("Copy = %q, %v; want the document", path, err)
+	}
 }

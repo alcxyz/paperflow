@@ -517,6 +517,11 @@ func (w *Watcher) handleEvent(path string) {
 		w.retryLater(path)
 		return
 	}
+	if errors.Is(err, fileops.ErrPlaced) {
+		log.Printf("%s was not ingested: %v", filename, err)
+		w.notifier.Send("Not ingested", fmt.Sprintf("The sorted copy of %s was changed at once or could not be checked. The original stays in %s.", filename, w.watchDir))
+		return
+	}
 	if err != nil {
 		log.Printf("error processing %s: %v", filename, err)
 		return

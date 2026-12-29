@@ -2,7 +2,7 @@
 
 A file organizer and [Paperless-ngx](https://docs.paperless-ngx.com/) ingestion tool. Watches a directory for new files, sorts them into structured subdirectories by type and date, and optionally ingests them into Paperless-ngx via local directory or API.
 
-Single binary for Linux and macOS, with [experimental Windows support](#windows-experimental). No race conditions. Batched notifications.
+Single binary for Linux and macOS, with [experimental Windows support](#windows-experimental). Batched notifications.
 
 ## How it works
 

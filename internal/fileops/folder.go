@@ -91,6 +91,14 @@ func (e entry) is(want fs.FileInfo) error {
 	return nil
 }
 
+// isUnchanged is is, and returns ErrChanged if the file was changed since it was described.
+func (e entry) isUnchanged(want fs.FileInfo) error {
+	if err := e.is(want); err != nil || !want.Mode().IsRegular() {
+		return err
+	}
+	return checkUnchanged(e, want)
+}
+
 func (e entry) remove() error { return e.dir.root.Remove(e.name) }
 
 // removeOnly removes the open file from its name, and no other file that has it.

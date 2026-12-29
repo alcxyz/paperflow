@@ -14,6 +14,8 @@ import (
 	"github.com/alcxyz/paperflow/internal/ingest"
 )
 
+var openFile = fileops.Open // replaced in tests
+
 // Result describes the outcome of processing a single file.
 type Result struct {
 	Filename string
@@ -93,8 +95,12 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	var file *os.File
 	var openErr error
 	if o.shouldIngest(b, ext) {
-		if file, openErr = fileops.Open(path); openErr == nil {
+		if file, openErr = openFile(path); openErr == nil {
 			defer func() { _ = file.Close() }()
+			// Another file can have taken the name since it was described.
+			if err := fileops.CheckOpened(file, info); err != nil {
+				return nil, fmt.Errorf("opening %s: %w", path, err)
+			}
 		} else if errors.Is(openErr, fileops.ErrInUse) {
 			return nil, fmt.Errorf("opening %s: %w", path, openErr)
 		}
@@ -106,6 +112,9 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 		destPath, sorted, err = fileops.MoveOpen(file, destPath, o.CheckDir)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
+			if sorted != file {
+				_ = file.Close() // frees the space of the original
+			}
 		}
 	} else {
 		destPath, err = fileops.MoveFile(path, info, destPath, o.CheckDir)

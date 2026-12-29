@@ -854,10 +854,13 @@ func TestCheckUnchanged(t *testing.T) {
 // that has kept the original open can write to it after the comparison.
 func TestMoveCopyKeepsEveryEdit(t *testing.T) {
 	skipOnOverlay(t)
-	for _, step := range []string{"copied", "placed", "claimed", "compared", "removing"} {
+	for _, step := range []string{"copied", "placed", "claimed", "read original", "compared", "removing"} {
+		if step == "read original" && runtime.GOOS == "windows" {
+			continue // writers are always kept out there
+		}
 		for _, writer := range writers() {
 			for _, leased := range []bool{false, true} {
-				if leased && !useLeases {
+				if leased && (!useLeases || step == "read original") {
 					continue
 				}
 				if !leased && writer.keepsOpen && (step == "compared" || step == "removing") {
@@ -947,7 +950,14 @@ func testMoveCopyKeepsEdit(t *testing.T, step string, leased bool, writer writer
 	if leased {
 		requireLease(t, in)
 	}
+	if step == "read original" && writer.name == "has it mapped" {
+		skipOnTmpfs(t, dir)
+	}
 	write := writer.start(t, src)
+	hourAgo := time.Now().Add(-time.Hour) // file times have a coarse clock
+	if err := os.Chtimes(src, hourAgo, hourAgo); err != nil {
+		t.Fatal(err)
+	}
 
 	// The writer may have to wait until the move is done.
 	written := make(chan error, 1)
@@ -1188,7 +1198,9 @@ func TestMoveOpenReturnsTheSortedFile(t *testing.T) {
 						t.Fatal(err)
 					}
 					changedOriginal = holds(t, filepath.Dir(src), "DOCument")
-					changedCopy = crossDevice && fileExists(sorted) && fileContent(sorted) != before
+					// An empty file there only takes the name, see renameChecked.
+					taken := at == "renaming" && before == ""
+					changedCopy = crossDevice && !taken && fileExists(sorted) && fileContent(sorted) != before
 				}
 				path, got, err := MoveOpen(in, sorted, noCheck)
 				atStep = func(string) {}
@@ -1346,7 +1358,82 @@ func TestMoveKeepsOriginalIfOtherSizeWasPlaced(t *testing.T) {
 			}
 		}
 	}
-	if _, _, err := moveCopyTo(t, in, filepath.Join(dir, "scan.pdf")); !errors.Is(err, ErrChanged) || fileContent(src) != "document" {
-		t.Errorf("moveCopy = %v, original = %q; want %v and the original", err, fileContent(src), ErrChanged)
+	if _, _, err := moveCopyTo(t, in, filepath.Join(dir, "scan.pdf")); !errors.Is(err, ErrPlaced) || fileContent(src) != "document" {
+		t.Errorf("moveCopy = %v, original = %q; want %v and the original", err, fileContent(src), ErrPlaced)
+	}
+}
+
+func TestCheckOpened(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(path string) error
+		want   error
+	}{
+		"unchanged": {func(string) error { return nil }, nil},
+		"replaced": {func(path string) error {
+			return errors.Join(os.Rename(path, path+".old"), os.WriteFile(path, []byte("document"), 0644))
+		}, ErrMoved},
+		"written to": {func(path string) error { return os.WriteFile(path, []byte("longer document"), 0644) }, ErrChanged},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "scan.pdf")
+			writeFile(t, path, "document")
+			described, err := Describe(path)
+			if err := errors.Join(err, tt.change(path)); err != nil {
+				t.Fatal(err)
+			}
+			file, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			if err := CheckOpened(file, described); !errors.Is(err, tt.want) {
+				t.Errorf("CheckOpened = %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+// A file that is written to while its move is prepared has not settled yet.
+func TestMoveLeavesFileThatIsWritten(t *testing.T) {
+	for name, move := range map[string]func(src, dst string, change func()) error{
+		"MoveFile": func(src, dst string, change func()) error {
+			described, err := Describe(src)
+			if err != nil {
+				return err
+			}
+			change()
+			_, err = MoveFile(src, described, dst, noCheck)
+			return err
+		},
+		"MoveOpen": func(src, dst string, change func()) error {
+			in, err := Open(src)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = in.Close() }()
+			atStep = func(at string) {
+				if at == "opened both" {
+					change()
+				}
+			}
+			defer func() { atStep = func(string) {} }()
+			_, sorted, err := MoveOpen(in, dst, noCheck)
+			if err == nil {
+				_ = sorted.Close()
+			}
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "MoveOpen" && runtime.GOOS == "windows" {
+				t.Skip("an open file cannot be written to")
+			}
+			src, dst := filepath.Join(t.TempDir(), "scan.pdf"), filepath.Join(t.TempDir(), "scan.pdf")
+			writeFile(t, src, "document")
+			err := move(src, dst, func() { writeFile(t, src, "longer document") })
+			if !errors.Is(err, ErrChanged) || fileContent(src) != "longer document" || fileExists(dst) {
+				t.Errorf("move = %v, file = %q; want %v and the file in place", err, fileContent(src), ErrChanged)
+			}
+		})
 	}
 }

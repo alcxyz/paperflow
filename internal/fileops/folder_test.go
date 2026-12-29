@@ -16,8 +16,6 @@ import (
 	"time"
 )
 
-const hiddenPrefix = ".paperflow-"
-
 // moves are the ways to move a file. The file must be in the directory root.
 var moves = map[string]func(src, dst string, root fs.FileInfo) error{
 	"MoveOpen": func(src, dst string, root fs.FileInfo) error {
@@ -334,8 +332,13 @@ func TestMoveWithChangedHiddenFiles(t *testing.T) {
 				atStep = func(string) {}
 				after := files(t, string(r))
 				left := slices.Collect(maps.Values(after))
-				if err != nil && fileExists(src) && !errors.Is(err, ErrChanged) && !errors.Is(err, ErrInUse) {
-					t.Errorf("%s at step %d of %q: move = %v, want an error that is tried again", change, step, steps, err)
+				// Another attempt must not make one more copy each time.
+				want := errors.Is(err, ErrChanged) || errors.Is(err, ErrInUse)
+				if slices.Contains(steps, "placed") {
+					want = errors.Is(err, ErrPlaced) && !want
+				}
+				if err != nil && fileExists(src) && !want {
+					t.Errorf("%s at step %d of %q: move = %v, want an error that is tried again only before the copy has its name", change, step, steps, err)
 				}
 				for file := range after {
 					// An edited original must not get stuck at its hidden name.

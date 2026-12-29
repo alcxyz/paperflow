@@ -893,3 +893,22 @@ func TestRun_WatchesTheListedDirectory(t *testing.T) {
 		t.Error("an event in the other directory moved a file that was there before the start")
 	}
 }
+
+// Each attempt would make another copy if a program changes every new one at once.
+func TestHandleEvent_DoesNotRepeatPlacedCopies(t *testing.T) {
+	for want, err := range map[int]error{0: fileops.ErrPlaced, 1: fileops.ErrChanged} {
+		t.Run(err.Error(), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			w.inUseRetry = time.Hour
+			defer w.cancelPending()
+			w.organizer.CheckDir = func(os.FileInfo) error { return fmt.Errorf("test: %w", err) }
+			w.handleEvent(path)
+			if len(w.pending) != want || !exists(path) {
+				t.Errorf("pending = %d, want %d and the file in place", len(w.pending), want)
+			}
+		})
+	}
+}

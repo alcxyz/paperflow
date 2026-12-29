@@ -4,30 +4,96 @@ package fileops
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-// renameChecked is renameNew where the system has no such rename. A file that
-// another process creates at dst right before the rename is replaced.
+var renameAt = unix.Renameat // replaced in tests
+
+// renameChecked is renameNew where the system has no such rename. It first takes the name
+// dst with an empty file, which fails if there is any file, and then replaces that one. So
+// only a file that another program puts at dst without regard for the one that is there,
+// between the two steps, is replaced.
+//
+// The empty file is opened for reading only: closing it then causes no IN_CLOSE_WRITE, on
+// which Paperless-ngx would consume it. The rename causes IN_MOVED_TO, as any other.
 func renameChecked(src, dst entry) error {
-	_, err := dst.lstat()
-	if err == nil {
-		err = fs.ErrExist
-	}
-	if errors.Is(err, fs.ErrNotExist) {
-		atStep("renaming")
-		for {
-			err = unix.Renameat(int(src.dir.self.Fd()), src.name, int(dst.dir.self.Fd()), dst.name)
-			if !errors.Is(err, unix.EINTR) {
-				break
-			}
-		}
-	}
-	if err != nil {
+	if err := takeAndRename(src, dst); err != nil {
 		return &os.LinkError{Op: "rename", Old: src.path(), New: dst.path(), Err: err}
 	}
 	return nil
+}
+
+func takeAndRename(src, dst entry) error {
+	info, err := src.lstat()
+	if err != nil {
+		return err
+	}
+	if !onSameVolume(src.dir, dst.dir) {
+		return unix.EXDEV // before anything is created
+	}
+	if info.IsDir() {
+		// It cannot replace a file, nor a directory that is not empty.
+		if _, err := dst.lstat(); err == nil {
+			return fs.ErrExist
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return renameOver(src, dst)
+	}
+	if strings.HasPrefix(dst.name, hiddenPrefix) {
+		return renameOver(src, dst) // a random name, so nothing else creates a file there
+	}
+	empty, err := reserve(dst)
+	if err != nil {
+		return err
+	}
+	err = renameOver(src, dst)
+	if err == nil {
+		return nil
+	}
+	unreserve(dst, empty)
+	if errors.Is(err, fs.ErrExist) {
+		// Some servers never replace a file. Another name would not help.
+		return fmt.Errorf("replacing the empty file that takes the name: %v", err)
+	}
+	return err
+}
+
+func renameOver(src, dst entry) error {
+	atStep("renaming")
+	for {
+		err := renameAt(int(src.dir.self.Fd()), src.name, int(dst.dir.self.Fd()), dst.name)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+// reserve creates an empty file. The error is fs.ErrExist if there is any file.
+func reserve(at entry) (fs.FileInfo, error) {
+	const flags = unix.O_RDONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	for {
+		fd, err := unix.Openat(int(at.dir.self.Fd()), at.name, flags, 0600)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		file := os.NewFile(uintptr(fd), at.path())
+		defer func() { _ = file.Close() }()
+		return file.Stat()
+	}
+}
+
+// unreserve removes the file made by reserve, unless it was replaced or written to.
+func unreserve(at entry, empty fs.FileInfo) {
+	if info, err := at.lstat(); err == nil && info.Size() == 0 && sameIdentity(info, empty) {
+		_ = at.remove()
+	}
 }

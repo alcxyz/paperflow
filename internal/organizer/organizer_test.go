@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/fileops"
 	"github.com/alcxyz/paperflow/internal/ingest"
 )
 
@@ -343,5 +344,29 @@ func TestProcessFile_IngestsTheSortedFile(t *testing.T) {
 	}
 	if ingester.got != "the document" {
 		t.Errorf("ingested %q, want the document that was sorted", ingester.got)
+	}
+}
+
+// A file that takes the name while the destination is set up has not settled yet, and
+// would be sorted by the date of the earlier one.
+func TestProcessFile_LeavesNewerFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "scan.pdf")
+	if err := os.WriteFile(src, []byte("the document"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	openFile = func(path string) (*os.File, error) {
+		if err := errors.Join(os.Rename(src, src+".old"), os.WriteFile(src, []byte("unfinished"), 0644)); err != nil {
+			t.Fatal(err)
+		}
+		return fileops.Open(path)
+	}
+	t.Cleanup(func() { openFile = fileops.Open })
+	ingester := &replacingIngester{path: filepath.Join(dir, "none")}
+	if _, err := NewOrganizer(testConfig(dir), ingester).ProcessFile(src); !errors.Is(err, fileops.ErrMoved) {
+		t.Errorf("ProcessFile = %v, want %v", err, fileops.ErrMoved)
+	}
+	if got, err := os.ReadFile(src); err != nil || string(got) != "unfinished" || ingester.got != "" {
+		t.Errorf("file = %q, %v, ingested = %q; want the newer file in place", got, err, ingester.got)
 	}
 }

@@ -63,8 +63,12 @@ func fileSystem(file *os.File) (uint32, error) {
 // its server cooperates. It refuses one with the same error as for a file that is
 // being written.
 func leaseNeedsServer(fsType uint32) bool {
+	return fsType == unix.NFS_SUPER_MAGIC || isSMB(fsType)
+}
+
+func isSMB(fsType uint32) bool {
 	switch fsType {
-	case unix.NFS_SUPER_MAGIC, unix.SMB_SUPER_MAGIC, unix.CIFS_SUPER_MAGIC, unix.SMB2_SUPER_MAGIC:
+	case unix.SMB_SUPER_MAGIC, unix.CIFS_SUPER_MAGIC, unix.SMB2_SUPER_MAGIC:
 		return true
 	}
 	return false
