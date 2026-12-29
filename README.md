@@ -104,7 +104,7 @@ What differs from Linux and macOS:
 - The config and token are in `%AppData%\paperflow\`, and the log and state in `%LocalAppData%\paperflow\`. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` change this too.
 - Paths in `config.toml` need single quotes, doubled backslashes or forward slashes: `'C:\Scans'`, `"C:\\Scans"` or `"C:/Scans"`. `~` works as well.
 - If OneDrive backs up your Documents folder, that folder is not `~/Documents`. Use its real path, for example `~/OneDrive/Documents`.
-- Most programs keep a file from being moved while they have it open. paperflow then tries again every 30 seconds until the file is closed.
+- Most programs keep a file from being moved while they have it open. paperflow then tries again every 30 seconds, or every `settle_delay` if that is longer, until the file is closed.
 - If the watch directory is renamed, paperflow can take a minute to notice.
 
 ## Quick start

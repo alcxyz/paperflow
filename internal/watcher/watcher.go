@@ -68,7 +68,10 @@ type Watcher struct {
 	// existing describes the entries of watchDir when Run started, by name.
 	existing map[string]fs.FileInfo
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// placed describes the files that got the error ErrPlaced, by name. They are not tried
+	// again until they change.
+	placed  map[string]fs.FileInfo
 	pending map[string]*pendingEvent
 	closed  bool // no more files are scheduled
 	// active counts running handleEvent calls. It only grows from the event
@@ -112,8 +115,9 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		signals:           make(chan os.Signal, 1),
 		settleDelay:       settleDelay,
 		rootCheckInterval: defaultRootCheckInterval,
-		inUseRetry:        defaultInUseRetry,
+		inUseRetry:        max(defaultInUseRetry, settleDelay),
 		pending:           make(map[string]*pendingEvent),
+		placed:            make(map[string]fs.FileInfo),
 	}
 	w.organizer.CheckDir = w.checkDir
 	return w, nil
@@ -261,6 +265,11 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			if event.Op&(fsnotify.Create|fsnotify.Rename|fsnotify.Write) == 0 {
 				continue
 			}
+			if event.Has(fsnotify.Create) {
+				w.mu.Lock()
+				delete(w.placed, filepath.Base(event.Name)) // another file, which can look the same
+				w.mu.Unlock()
+			}
 			w.scheduleEvent(event.Name)
 
 		case err, ok := <-errs:
@@ -403,26 +412,43 @@ func (w *Watcher) scheduleEvent(path string) {
 		return
 	}
 
+	seen := describe(path)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if pending, ok := w.pending[path]; ok {
 		pending.timer.Stop()
 	}
-	w.startTimer(path, w.settleDelay)
+	w.startTimer(path, seen, w.settleDelay)
 }
 
 // retryLater schedules path again after another program kept it from being
 // moved, unless a new event has already done so.
 func (w *Watcher) retryLater(path string) {
+	w.retryAfter(path, w.inUseRetry)
+}
+
+func (w *Watcher) retryAfter(path string, delay time.Duration) {
+	seen := describe(path)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if _, ok := w.pending[path]; !ok && !w.closed {
-		w.startTimer(path, w.inUseRetry)
+		w.startTimer(path, seen, delay)
 	}
 }
 
-// startTimer handles path after delay. The caller holds mu.
-func (w *Watcher) startTimer(path string, delay time.Duration) {
+// describe returns nil if there is no description of the file.
+func describe(path string) fs.FileInfo {
+	info, err := fileops.Describe(path)
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+// startTimer handles path after delay if it is still as seen then. Another file can have
+// taken the name since, or the file can have been changed, and the event for that can come
+// at any time. The caller holds mu.
+func (w *Watcher) startTimer(path string, seen fs.FileInfo, delay time.Duration) {
 	pending := &pendingEvent{}
 	pending.timer = time.AfterFunc(delay, func() {
 		w.mu.Lock()
@@ -435,7 +461,9 @@ func (w *Watcher) startTimer(path string, delay time.Duration) {
 		w.mu.Unlock()
 		defer w.active.Done()
 
-		w.handleEvent(path)
+		w.handle(path, func(info fs.FileInfo) bool {
+			return w.settleDelay == 0 || seen != nil && fileops.Unchanged(info, seen)
+		})
 	})
 	w.pending[path] = pending
 }
@@ -451,8 +479,14 @@ func (w *Watcher) cancelPending() {
 	}
 }
 
-// handleEvent processes a single file event.
+// handleEvent processes a single file event without a settle delay.
 func (w *Watcher) handleEvent(path string) {
+	w.handle(path, func(fs.FileInfo) bool { return true })
+}
+
+// handle processes the file at path if settled returns true for its description. No other
+// file is processed, whatever is at path by then.
+func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 	// Only process files at the root of WatchDir (not in subdirectories).
 	if filepath.Dir(path) != w.watchDir {
 		return
@@ -483,7 +517,7 @@ func (w *Watcher) handleEvent(path string) {
 		return
 	}
 
-	info, err := os.Lstat(path)
+	info, err := fileops.Describe(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return // moved by a prior event
 	}
@@ -501,7 +535,19 @@ func (w *Watcher) handleEvent(path string) {
 		return
 	}
 
-	result, err := w.organizer.ProcessFile(path)
+	w.mu.Lock()
+	placed := w.placed[filename]
+	w.mu.Unlock()
+	if placed != nil && fileops.Unchanged(info, placed) {
+		log.Printf("skipping %s: an earlier attempt left it in place", filename)
+		return
+	}
+	if !settled(info) {
+		w.retryAfter(path, w.settleDelay)
+		return
+	}
+
+	result, err := w.organizer.ProcessDescribed(path, info)
 	if errors.Is(err, fileops.ErrInUse) {
 		log.Printf("%s is in use by another program, trying again in %s", filename, w.inUseRetry)
 		w.retryLater(path)
@@ -519,7 +565,10 @@ func (w *Watcher) handleEvent(path string) {
 	}
 	if errors.Is(err, fileops.ErrPlaced) {
 		log.Printf("%s was not ingested: %v", filename, err)
-		w.notifier.Send("Not ingested", fmt.Sprintf("The sorted copy of %s was changed at once or could not be checked. The original stays in %s.", filename, w.watchDir))
+		w.mu.Lock()
+		w.placed[filename] = info
+		w.mu.Unlock()
+		w.notifier.Send("Not ingested", fmt.Sprintf("The sorted copy of %s was changed at once, or could not be checked or written to disk. The original stays in %s.", filename, w.watchDir))
 		return
 	}
 	if err != nil {

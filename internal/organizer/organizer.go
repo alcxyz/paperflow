@@ -3,6 +3,7 @@ package organizer
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -52,7 +53,13 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
+	return o.ProcessDescribed(path, info)
+}
 
+// ProcessDescribed is ProcessFile for the file that info from fileops.Describe describes.
+// The error is fileops.ErrMoved if another one is at path by now, and fileops.ErrChanged if
+// the file was changed since.
+func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("not a regular file: %s", path)
 	}
@@ -88,6 +95,7 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return nil, fmt.Errorf("creating directory %s: %w", destDir, err)
 	}
+	var err error
 
 	// Keep the file open from before the move until it is ingested, so that the
 	// document that is sorted is also the one that gets ingested, whatever
@@ -97,10 +105,6 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	if o.shouldIngest(b, ext) {
 		if file, openErr = openFile(path); openErr == nil {
 			defer func() { _ = file.Close() }()
-			// Another file can have taken the name since it was described.
-			if err := fileops.CheckOpened(file, info); err != nil {
-				return nil, fmt.Errorf("opening %s: %w", path, err)
-			}
 		} else if errors.Is(openErr, fileops.ErrInUse) {
 			return nil, fmt.Errorf("opening %s: %w", path, openErr)
 		}
@@ -109,7 +113,7 @@ func (o *Organizer) ProcessFile(path string) (*Result, error) {
 	// On a name collision, Move appends a timestamp suffix.
 	var sorted *os.File
 	if file != nil {
-		destPath, sorted, err = fileops.MoveOpen(file, destPath, o.CheckDir)
+		destPath, sorted, err = fileops.MoveOpen(file, info, destPath, o.CheckDir)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
 			if sorted != file {

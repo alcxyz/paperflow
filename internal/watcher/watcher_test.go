@@ -912,3 +912,139 @@ func TestHandleEvent_DoesNotRepeatPlacedCopies(t *testing.T) {
 		})
 	}
 }
+
+// The delay starts again if the file is another one by the time it ends, or was changed,
+// whether or not there has been an event for that.
+func TestScheduleEvent_ProcessesOnlySettledFile(t *testing.T) {
+	for name, change := range map[string]func(path string) error{
+		"replaced": func(path string) error {
+			return errors.Join(os.WriteFile(path+".new", []byte("part"), 0600), os.Rename(path+".new", path))
+		},
+		"changed": func(path string) error { return os.WriteFile(path, []byte("part of it"), 0600) },
+	} {
+		for _, late := range []bool{false, true} { // while the timer runs, or once it has ended
+			t.Run(fmt.Sprintf("%s, late: %v", name, late), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "scan.pdf")
+				writeTestFile(t, path, []byte("data"))
+				w := testWatcher(t, dir)
+				var err error
+				if w.root, err = fileops.StatDir(dir); err != nil {
+					t.Fatal(err)
+				}
+				w.settleDelay = time.Hour // for the second time
+				defer w.cancelPending()
+				checked := make(chan struct{})
+				statRoot = func(path string) (os.FileInfo, error) {
+					defer close(checked)
+					if late {
+						time.Sleep(20 * time.Millisecond) // for file systems with coarse times
+						if err := change(filepath.Join(path, "scan.pdf")); err != nil {
+							t.Error(err)
+						}
+					}
+					return os.Stat(path)
+				}
+				t.Cleanup(func() { statRoot = os.Stat })
+
+				seen := describe(path)
+				if !late {
+					time.Sleep(20 * time.Millisecond)
+					if err := change(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w.mu.Lock()
+				w.startTimer(path, seen, time.Millisecond)
+				w.mu.Unlock()
+				<-checked
+				w.active.Wait()
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				if len(w.pending) != 1 || !exists(path) {
+					t.Errorf("pending = %d, want 1 and the file in place", len(w.pending))
+				}
+			})
+		}
+	}
+}
+
+// Neither a rescan nor a timer that was started before may lead to another copy.
+func TestHandle_LeavesPlacedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	var err error
+	if w.root, err = fileops.StatDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	w.organizer.CheckDir = func(os.FileInfo) error {
+		attempts.Add(1)
+		return fileops.ErrPlaced
+	}
+	attempt := func() {
+		w.rescan()
+		waitFor(t, 5*time.Second, func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return len(w.pending) == 0
+		})
+		w.active.Wait()
+	}
+	attempt()
+	attempt()
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("attempts = %d, want 1", got)
+	}
+	time.Sleep(20 * time.Millisecond) // for file systems with coarse times
+	writeTestFile(t, path, []byte("same"))
+	attempt()
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("attempts = %d, want 2 after a change", got)
+	}
+
+	// The user can add the same file again, which looks the same on Windows.
+	events, sigCh, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+	go func() { done <- w.loop(events, nil, sigCh, nil, nil) }()
+	events <- fsnotify.Event{Name: path, Op: fsnotify.Create}
+	waitFor(t, 5*time.Second, func() bool { return attempts.Load() == 3 })
+	sigCh <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Errorf("loop: %v", err)
+	}
+	w.shutdown()
+}
+
+func TestNewWatcher_RetriesNotBeforeSettled(t *testing.T) {
+	cfg := testWatcher(t, t.TempDir()).config
+	cfg.SettleDelay = "1m"
+	w, err := NewWatcher(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.inUseRetry != time.Minute {
+		t.Errorf("retry after %v, want the settle delay", w.inUseRetry)
+	}
+}
+
+// The file that was found to be settled is the one that is processed.
+func TestHandle_ProcessesDescribedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w := testWatcher(t, dir)
+	w.inUseRetry = time.Hour
+	defer w.cancelPending()
+	w.handle(path, func(os.FileInfo) bool {
+		if err := errors.Join(os.WriteFile(path+".new", []byte("part"), 0600), os.Rename(path+".new", path)); err != nil {
+			t.Error(err)
+		}
+		return true
+	})
+	if !exists(path) {
+		t.Error("another file was moved")
+	}
+}

@@ -83,6 +83,19 @@ func onSameVolume(a, b *folder) bool {
 	return errA == nil && errB == nil && infoA.VolumeSerialNumber == infoB.VolumeSerialNumber
 }
 
+// canStoreOpen is whether storeOpen works. If not, a file cannot be stored that another
+// program has written.
+const canStoreOpen = false
+
+// storeOpen does nothing: Windows cannot write out a file that is open for reading.
+func storeOpen(*os.File) error { return nil }
+
+// storeNames does nothing, for the same reason.
+func storeNames(*folder) error { return nil }
+
+// cannotFlush reports whether err means that a file system does not support flush.
+func cannotFlush(err error) bool { return errors.Is(err, windows.ERROR_INVALID_FUNCTION) }
+
 // openSelf opens the directory in a way that keeps it, and those above it, from being
 // renamed or removed until it is closed. Its path without links then leads to it, which
 // open and renameNew rely on. A link in the configured path can be changed meanwhile.

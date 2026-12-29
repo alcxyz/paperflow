@@ -367,7 +367,7 @@ func TestMoveOpenDoesNotCopyAfterOtherErrors(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { atStep = func(string) {} })
-	if _, _, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"), noCheck); !errors.Is(err, fs.ErrNotExist) {
+	if _, _, err := MoveOpen(in, statOpen(t, in), filepath.Join(sorted, "scan.pdf"), noCheck); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("MoveOpen = %v, want %v", err, fs.ErrNotExist)
 	}
 	if names := dirNames(t, sorted); len(names) != 0 {
@@ -469,6 +469,31 @@ func TestCopyPreservesPermissions(t *testing.T) {
 	}
 }
 
+// The document can belong to another user and be readable for a group only.
+func TestCopyIsReadableForOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows keeps only the read-only bit of a mode")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.pdf")
+	writeFile(t, src, "synthetic document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	if err := os.Chmod(src, 0240); err != nil {
+		t.Fatal(err)
+	}
+	dst, _, err := Copy(in, filepath.Join(dir, "copy.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dst); err != nil || info.Mode().Perm() != 0640 {
+		t.Errorf("copy = %v, %v; want mode 0640", info, err)
+	}
+}
+
 // The original can change between copying it and removing it.
 func TestRemoveOriginal(t *testing.T) {
 	skipOnOverlay(t)
@@ -487,6 +512,13 @@ func TestRemoveOriginal(t *testing.T) {
 		{"replaced", func(t *testing.T, src string) {
 			replaceKeepingTime(t, src, "DOCUMENT")
 		}, ErrChanged.Error(), "DOCUMENT"},
+		{"replaced by a new file with the same content", func(t *testing.T, src string) {
+			writeFile(t, src+".new", "document")
+			later := time.Now().Add(time.Hour)
+			if err := errors.Join(os.Chtimes(src+".new", later, later), os.Rename(src+".new", src)); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrChanged.Error(), "document"},
 		{"rewritten", func(t *testing.T, src string) {
 			writeFile(t, src, "longer document")
 		}, ErrChanged.Error(), "longer document"},
@@ -534,8 +566,9 @@ func TestRemoveOriginal(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer copied.discard()
+			want := statPath(t, src)
 			tt.change(t, src)
-			err = claimAndRemove(entryAt(t, src), copied.sum)
+			err = claimAndRemove(entryAt(t, src), want, copied.sum)
 			if (err == nil) != (tt.want == "") || (err != nil && !strings.Contains(err.Error(), tt.want)) {
 				t.Fatalf("removeOriginal = %v, want %q", err, tt.want)
 			}
@@ -621,7 +654,7 @@ func TestClaimPutsBackOnlyWhatItTook(t *testing.T) {
 							}
 						}
 					}
-					err = claimAndRemove(entryAt(t, src), document)
+					err = claimAndRemove(entryAt(t, src), statPath(t, src), document)
 					atStep = func(string) {}
 					info, lstatErr := os.Lstat(src)
 					if refused {
@@ -657,16 +690,34 @@ func entryAt(t *testing.T, path string) entry {
 
 func moveCopyTo(t *testing.T, in *os.File, dst string) (string, *os.File, error) {
 	t.Helper()
-	return moveCopy(in, nil, entryAt(t, in.Name()), entryAt(t, dst), nil)
+	return moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil)
 }
 
-func claimAndRemove(src entry, sum Sum) error {
+func statOpen(t *testing.T, file *os.File) fs.FileInfo {
+	t.Helper()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func statPath(t *testing.T, path string) fs.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func claimAndRemove(src entry, want fs.FileInfo, sum Sum) error {
 	taken, err := claim(src)
 	if err != nil {
 		return fmt.Errorf("the original stays: %w", err)
 	}
 	defer taken.close()
-	return taken.removeOriginal(sum)
+	return taken.removeOriginal(want, sum)
 }
 
 func fileExists(path string) bool {
@@ -736,11 +787,18 @@ func TestMoveOpen(t *testing.T) {
 
 			// The change happens while the move waits for its turn.
 			placeMu.Lock()
-			done := make(chan error, 1)
+			want, done, begun := statOpen(t, in), make(chan error, 1), make(chan struct{})
+			t.Cleanup(func() { atStep = func(string) {} })
+			atStep = func(step string) {
+				if step == "opening source" {
+					close(begun) // a rename before this would look like a change
+				}
+			}
 			go func() {
-				_, _, err := MoveOpen(in, filepath.Join(sorted, "scan.pdf"), noCheck)
+				_, _, err := MoveOpen(in, want, filepath.Join(sorted, "scan.pdf"), noCheck)
 				done <- err
 			}()
+			<-begun
 			tt.change(t, src)
 			placeMu.Unlock()
 			if err := <-done; !errors.Is(err, tt.wantErr) {
@@ -1043,7 +1101,7 @@ func TestRemoveOriginalIgnoresChangesToTheCopy(t *testing.T) {
 	copied.release()
 	_ = copied.file.Close() // it keeps writers out on Windows
 	writeFile(t, copied.at.path(), "document with metadata")
-	if err := claimAndRemove(entryAt(t, src), copied.sum); err != nil || fileExists(src) {
+	if err := claimAndRemove(entryAt(t, src), statPath(t, src), copied.sum); err != nil || fileExists(src) {
 		t.Errorf("removeOriginal = %v, want the original removed", err)
 	}
 	if readFile(t, copied.at.path()) != "document with metadata" {
@@ -1202,7 +1260,7 @@ func TestMoveOpenReturnsTheSortedFile(t *testing.T) {
 					taken := at == "renaming" && before == ""
 					changedCopy = crossDevice && !taken && fileExists(sorted) && fileContent(sorted) != before
 				}
-				path, got, err := MoveOpen(in, sorted, noCheck)
+				path, got, err := MoveOpen(in, statOpen(t, in), sorted, noCheck)
 				atStep = func(string) {}
 				if claimed := slices.Index(steps, "claiming"); changedCopy && (claimed < 0 || changeAt <= claimed) && fileContent(src) != "document" {
 					t.Errorf("MoveOpen = %v, original = %q; want it in place", err, fileContent(src))
@@ -1299,7 +1357,7 @@ func TestRemoveOriginalWithoutIdentities(t *testing.T) {
 			replaced = true
 		}
 	}
-	err := claimAndRemove(entryAt(t, src), sha256.Sum256([]byte("document")))
+	err := claimAndRemove(entryAt(t, src), statPath(t, src), sha256.Sum256([]byte("document")))
 	if err == nil || !replaced || fileContent(src) != "DOCUMENT" {
 		t.Errorf("removeOriginal = %v, replaced = %v, file at the source = %q; want the other file there", err, replaced, fileContent(src))
 	}
@@ -1386,8 +1444,8 @@ func TestCheckOpened(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = file.Close() }()
-			if err := CheckOpened(file, described); !errors.Is(err, tt.want) {
-				t.Errorf("CheckOpened = %v, want %v", err, tt.want)
+			if err := checkOpened(file, described); !errors.Is(err, tt.want) {
+				t.Errorf("checkOpened = %v, want %v", err, tt.want)
 			}
 		})
 	}
@@ -1417,7 +1475,7 @@ func TestMoveLeavesFileThatIsWritten(t *testing.T) {
 				}
 			}
 			defer func() { atStep = func(string) {} }()
-			_, sorted, err := MoveOpen(in, dst, noCheck)
+			_, sorted, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
 			if err == nil {
 				_ = sorted.Close()
 			}
@@ -1435,5 +1493,108 @@ func TestMoveLeavesFileThatIsWritten(t *testing.T) {
 				t.Errorf("move = %v, file = %q; want %v and the file in place", err, fileContent(src), ErrChanged)
 			}
 		})
+	}
+}
+
+// The file must still be the one that was described at the start once it has to be copied.
+func TestMoveToOtherFileSystemKeepsDescription(t *testing.T) {
+	skipOnOverlay(t)
+	t.Cleanup(func() { rename = renameNew })
+	for name, move := range moves {
+		t.Run(name, func(t *testing.T) {
+			src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+			writeFile(t, src, "document")
+			root, err := StatDir(filepath.Dir(src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rename = func(from, to entry) error {
+				if from.dir.path == to.dir.path {
+					return renameNew(from, to)
+				}
+				if runtime.GOOS == "windows" {
+					// The open file cannot be written to.
+					later := time.Now().Add(time.Hour)
+					if err := os.Chtimes(src, later, later); err != nil {
+						t.Error(err)
+					}
+				} else if err := os.WriteFile(src, []byte("document, more"), 0644); err != nil {
+					t.Error(err)
+				}
+				if runtime.GOOS == "windows" {
+					return syscall.Errno(17)
+				}
+				return syscall.EXDEV
+			}
+			if err := move(src, filepath.Join(dir, "scan.pdf"), root); !errors.Is(err, ErrChanged) || !fileExists(src) || len(dirNames(t, dir)) != 0 {
+				t.Errorf("move = %v, destination = %v; want %v and the file in place", err, dirNames(t, dir), ErrChanged)
+			}
+		})
+	}
+}
+
+// A file that takes the name of the original at any time before that is claimed stays, even
+// if only its identity and change time show that it is another one: it can be incomplete.
+func TestMoveCopyKeepsReplacedOriginal(t *testing.T) {
+	skipOnOverlay(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("an open file cannot be replaced in all steps")
+	}
+	withoutLeases(t)
+	t.Cleanup(func() { atStep = func(string) {} })
+	for changeAt, claimed := 1, false; !claimed; changeAt++ {
+		src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+		writeFile(t, src, "document")
+		in, err := Open(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var replacement fs.FileInfo
+		steps := 0
+		atStep = func(step string) {
+			if steps++; steps == changeAt {
+				replaceKeepingTime(t, src, "document")
+				replacement = statPath(t, src)
+				claimed = step == "claiming" // the last one with this name
+			}
+		}
+		_, moved, err := moveCopyTo(t, in, filepath.Join(dir, "scan.pdf"))
+		atStep = func(string) {}
+		if err == nil {
+			_ = moved.Close()
+		}
+		_ = in.Close()
+		if replacement == nil {
+			t.Fatal("no step before the original is claimed")
+		}
+		if info, statErr := os.Lstat(src); statErr != nil || !os.SameFile(info, replacement) || !changeTime(info).Equal(changeTime(replacement)) {
+			t.Errorf("replaced at step %d: move = %v, and the new file was touched (%v)", changeAt, err, statErr)
+		}
+	}
+}
+
+// The open file is what gets ingested, so it must be the described one, which is moved.
+func TestMoveOpenRejectsOtherOpenFile(t *testing.T) {
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	want, err := Describe(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another file has the name only while it is opened.
+	if err := os.Rename(src, src+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, src, "another")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	if err := errors.Join(os.Rename(src, src+".other"), os.Rename(src+".aside", src)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := MoveOpen(in, want, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || !fileExists(src) {
+		t.Errorf("MoveOpen = %v, want %v and the file in place", err, ErrMoved)
 	}
 }

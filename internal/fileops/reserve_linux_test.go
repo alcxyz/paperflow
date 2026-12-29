@@ -5,10 +5,13 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -173,32 +176,59 @@ func TestRenameCheckedMovesDirectory(t *testing.T) {
 	}
 }
 
-// Without a lease, a change that could not be written to disk may go unnoticed.
+// Without a lease, a change that could not be written to disk may go unnoticed. The original
+// must also stay if its copy, or the name of that, could not be written.
 func TestMoveCopyNeedsFlush(t *testing.T) {
 	skipOnOverlay(t)
 	withoutLeases(t)
 	t.Cleanup(func() { syncFile = (*os.File).Sync })
 	for _, tt := range []struct {
 		err    error
-		failAt int // 0 for each time
+		of     string // what cannot be written, or "" for everything
+		failAt int    // 0 for each time
 		copied bool
-		gone   bool // the original
+		want   error // nil if there is another one, or none
+		gone   bool  // the original
 	}{
-		{unix.EIO, 0, false, false}, // no copy, so another attempt does not add one more
-		{unix.EIO, 2, true, false},
-		{unix.EIO, 3, true, false},
-		{unix.EINVAL, 0, true, true}, // not supported there
-		{unix.ENOTSUP, 0, true, true},
+		{unix.EIO, "original", 1, false, unix.EIO, false}, // no copy, so another attempt does not add one more
+		{unix.EIO, "original", 2, true, nil, false},
+		{unix.EIO, "original", 3, true, nil, false},
+		{unix.EIO, "copy", 1, false, unix.EIO, false},
+		{unix.EIO, "2026", 1, true, ErrPlaced, false},
+		{unix.EIO, "bucket", 1, true, ErrPlaced, false},
+		{unix.EINVAL, "", 0, true, nil, true}, // not supported there
+		{unix.ENOTSUP, "", 0, true, nil, true},
+		{unix.ENOTTY, "", 0, true, nil, true},
 	} {
-		src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+		src, dir := filepath.Join(t.TempDir(), "scan.pdf"), filepath.Join(t.TempDir(), "bucket", "2026")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
 		writeFile(t, src, "document")
 		in, err := Open(src)
 		if err != nil {
 			t.Fatal(err)
 		}
-		calls := 0
-		syncFile = func(*os.File) error {
-			if calls++; tt.failAt == 0 || calls == tt.failAt {
+		calls := map[string]int{}
+		syncFile = func(file *os.File) error {
+			var of string
+			if info, err := file.Stat(); err != nil {
+				t.Error(err)
+			} else if original, err := in.Stat(); err == nil && os.SameFile(info, original) {
+				of = "original"
+			} else if !info.IsDir() {
+				of = "copy"
+			} else {
+				for _, path := range []string{dir, filepath.Dir(dir)} {
+					if want, err := os.Stat(path); err == nil && os.SameFile(info, want) {
+						of = filepath.Base(path)
+					}
+				}
+				if fileContent(src) != "document" {
+					t.Error("a directory was only written after the original was taken")
+				}
+			}
+			if calls[of]++; tt.of == "" || tt.of == of && calls[of] == tt.failAt {
 				return tt.err
 			}
 			return nil
@@ -208,8 +238,180 @@ func TestMoveCopyNeedsFlush(t *testing.T) {
 			_ = moved.Close()
 		}
 		_ = in.Close()
-		if (err == nil) != tt.copied || (len(dirNames(t, dir)) == 1) != tt.copied || (fileContent(src) != "document") != tt.gone {
-			t.Errorf("%v at %d: move = %v, copies = %v, original = %q", tt.err, tt.failAt, err, dirNames(t, dir), fileContent(src))
+		if !errors.Is(err, tt.want) || (len(dirNames(t, dir)) == 1) != tt.copied || (fileContent(src) != "document") != tt.gone {
+			t.Errorf("%v for %q at %d: move = %v, copies = %v, original = %q", tt.err, tt.of, tt.failAt, err, dirNames(t, dir), fileContent(src))
+		}
+	}
+}
+
+// What must be on the disk is the file that has the name and the directories it is in,
+// whatever has taken the place of any of them since.
+func TestStoreWritesWhatWasPlaced(t *testing.T) {
+	skipOnOverlay(t)
+	withoutLeases(t)
+	t.Cleanup(func() { syncFile, atStep = (*os.File).Sync, func(string) {} })
+	src, tree := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	bucket, link := filepath.Join(tree, "bucket"), filepath.Join(tree, "link")
+	if err := errors.Join(os.MkdirAll(filepath.Join(bucket, "2026", "12"), 0755), os.MkdirAll(filepath.Join(tree, "other", "2026", "12"), 0755), os.Symlink(bucket, link)); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	var synced []os.FileInfo
+	placed := false
+	syncFile = func(file *os.File) error {
+		info, err := file.Stat()
+		if placed {
+			synced = append(synced, info)
+		}
+		return err
+	}
+	dst := filepath.Join(bucket, "2026", "12", "scan.pdf")
+	atStep = func(step string) {
+		if step != "placed" {
+			return
+		}
+		placed = true
+		writeFile(t, dst+".new", "document")
+		if err := errors.Join(os.Rename(dst+".new", dst), os.Remove(link), os.Symlink(filepath.Join(tree, "other"), link)); err != nil {
+			t.Error(err)
+		}
+	}
+	_, moved, err := moveCopyTo(t, in, filepath.Join(link, "2026", "12", "scan.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = moved.Close()
+	for _, path := range []string{dst, filepath.Dir(dst), filepath.Join(bucket, "2026"), bucket, tree} {
+		want, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(synced, func(info os.FileInfo) bool { return os.SameFile(info, want) }) {
+			t.Errorf("%s was not written to disk", path)
+		}
+	}
+}
+
+// A program can write the hidden copy again before a lease keeps it from doing so.
+func TestMoveCopyFlushesOnceWritersAreOut(t *testing.T) {
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	if block, err := blockWriters(in); err != nil || !block.held() {
+		t.Skipf("no lease here: %v", err)
+	} else {
+		block.release()
+	}
+	t.Cleanup(func() { syncFile, atStep = (*os.File).Sync, func(string) {} })
+	placed, flushed := false, false
+	atStep = func(step string) { placed = placed || step == "placed" }
+	syncFile = func(file *os.File) error {
+		if info, err := file.Stat(); err == nil && placed && !info.IsDir() {
+			flushed = true
+		}
+		return nil
+	}
+	_, moved, err := moveCopyTo(t, in, filepath.Join(dir, "scan.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = moved.Close()
+	if !flushed {
+		t.Error("the copy was not written out once writers were kept out")
+	}
+}
+
+// Only a directory that paperflow can have created nothing in ends the way up without an error.
+func TestOpenAbove(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a", "b")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	open := func(path string) *os.File {
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	if above, err := openAbove(open("/")); above != nil || err != nil {
+		t.Errorf("above the root = %v, %v; want nothing", above, err)
+	}
+	inner := open(dir)
+	defer func() { _ = os.Chmod(filepath.Dir(dir), 0755) }()
+	for mode, want := range map[os.FileMode]error{0100: nil, 0300: fs.ErrPermission} { // inner can be new in the second one
+		if err := os.Chmod(filepath.Dir(dir), mode); err != nil {
+			t.Fatal(err)
+		}
+		if above, err := openAbove(inner); os.Getuid() != 0 && (above != nil || !errors.Is(err, want)) {
+			t.Errorf("above a directory with mode %04o = %v, %v; want %v", mode, above, err, want)
+		}
+	}
+	file := filepath.Join(t.TempDir(), "file") // stands for any other error
+	writeFile(t, file, "")
+	if above, err := openAbove(open(file)); err == nil {
+		t.Errorf("above a file = %v, want an error", above)
+	}
+}
+
+// A named pipe can take the place of a file at any time.
+func TestOpenDoesNotWaitForPipe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func() (*os.File, error){
+		"Open": func() (*os.File, error) { return Open(path) }, "open": entryAt(t, path).open, "openShared": entryAt(t, path).openShared,
+	} {
+		done := make(chan error, 1)
+		go func() {
+			file, err := open()
+			if err == nil {
+				_ = file.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s waits for a writer", name)
+		}
+	}
+}
+
+// As with a file that Samba has given to a client, opening it must not wait or fail for good.
+func TestOpenReportsLeaseOfOthers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "scan.pdf")
+	writeFile(t, path, "document")
+	holder, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+	if _, err := unix.FcntlInt(holder.Fd(), unix.F_SETLEASE, unix.F_WRLCK); err != nil {
+		t.Skipf("no lease here: %v", err)
+	}
+	signal.Ignore(unix.SIGIO)
+	defer signal.Reset(unix.SIGIO)
+	for name, open := range map[string]func() (*os.File, error){
+		"Open": func() (*os.File, error) { return Open(path) }, "open": entryAt(t, path).open, "openShared": entryAt(t, path).openShared,
+	} {
+		if file, err := open(); !errors.Is(err, ErrInUse) {
+			t.Errorf("%s = %v, want %v", name, err, ErrInUse)
+			_ = file.Close()
 		}
 	}
 }

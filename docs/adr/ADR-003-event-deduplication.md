@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-04-21
-**Updated:** 2026-06-17
+**Updated:** 2026-12-29 (file must be unchanged after the quiet period)
 **Applies to:** `internal/watcher/watcher.go`
 
 ## Context
@@ -11,7 +11,7 @@ fsnotify delivers raw filesystem events, and a single user action (e.g., saving 
 
 ## Decision
 
-Deduplicate events using a per-file timer with a configurable quiet period (`settle_delay`, default `2s`). When a create, rename, or write event arrives for a file, any pending timer for that file is reset. The file is only processed after the quiet period elapses. This coalesces bursts of events into a single processing action and gives placeholder files time to receive their content before paperflow moves or ingests them.
+Deduplicate events using a per-file timer with a configurable quiet period (`settle_delay`, default `2s`). When a create, rename, or write event arrives for a file, any pending timer for that file is reset. The file is only processed after the quiet period elapses, and only if its size and times are still those from the start of the period: another file can have taken its name, or it can have changed, before the event for that arrives. Otherwise the period starts again. From then on, the move only accepts the file with that size and those times. On Windows and on file systems without a time of the last change of any kind, a file with the same size and modification time as the earlier one is not noticed here. This coalesces bursts of events into a single processing action and gives placeholder files time to receive their content before paperflow moves or ingests them.
 
 ## Alternatives Considered
 

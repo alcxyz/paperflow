@@ -74,7 +74,7 @@ func TestMoveNeverLeavesBothFiles(t *testing.T) {
 				return err
 			}
 			defer func() { _ = in.Close() }()
-			_, sorted, err := MoveOpen(in, dst, noCheck)
+			_, sorted, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
 			if err == nil {
 				_ = sorted.Close()
 			}
@@ -192,5 +192,29 @@ func TestMoveKeepsWritersFromTheCopy(t *testing.T) {
 			useRename(t, renameFile, false)
 			run(t, name == "renameNew")
 		})
+	}
+}
+
+// Another file cannot be written to disk here, so it is not taken for the copy.
+func TestMoveCopyRejectsReplacement(t *testing.T) {
+	t.Cleanup(func() { atStep = func(string) {} })
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	dst := filepath.Join(dir, "scan.pdf")
+	writeFile(t, src, "document")
+	in, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	atStep = func(step string) {
+		if step == "placed" {
+			if err := os.Rename(dst, dst+".aside"); err != nil {
+				t.Error(err)
+			}
+			writeFile(t, dst, "document")
+		}
+	}
+	if _, _, err := moveCopyTo(t, in, dst); !errors.Is(err, ErrPlaced) || !fileExists(src) {
+		t.Errorf("move = %v, want %v and the original in place", err, ErrPlaced)
 	}
 }

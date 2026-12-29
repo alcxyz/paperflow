@@ -19,12 +19,16 @@ import (
 // moves are the ways to move a file. The file must be in the directory root.
 var moves = map[string]func(src, dst string, root fs.FileInfo) error{
 	"MoveOpen": func(src, dst string, root fs.FileInfo) error {
+		want, err := Describe(src)
+		if err != nil {
+			return err
+		}
 		in, err := Open(src)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = in.Close() }()
-		_, moved, err := MoveOpen(in, dst, isDir(root))
+		_, moved, err := MoveOpen(in, want, dst, isDir(root))
 		if err != nil {
 			return err
 		}
@@ -69,6 +73,11 @@ func useRename(t *testing.T, renameFile func(src, dst entry) error, crossDevice 
 				return syscall.Errno(17)
 			}
 			return syscall.EXDEV
+		}
+		if crossDevice && !canStoreOpen {
+			// The open copy must show a new identity too there, which renameWithNewIdentity
+			// cannot do: it makes another file.
+			return renameNew(src, dst)
 		}
 		return renameFile(src, dst)
 	}

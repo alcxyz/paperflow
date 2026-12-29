@@ -5,7 +5,9 @@ package fileops
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -15,11 +17,81 @@ import (
 // removed while it is open. On Windows, it also cannot be opened for writing; see
 // blockWriters for Linux.
 func Open(path string) (*os.File, error) {
-	return os.Open(path)
+	return busy(os.OpenFile(path, readNow, 0))
 }
 
 // open is Open for a file in a folder.
-func (e entry) open() (*os.File, error) { return e.dir.root.Open(e.name) }
+func (e entry) open() (*os.File, error) { return busy(e.dir.root.OpenFile(e.name, readNow, 0)) }
+
+// readNow keeps open from waiting for a writer if a named pipe took the place of a file.
+const readNow = os.O_RDONLY | unix.O_NONBLOCK
+
+// busy makes err ErrInUse if a file server has the file open for a client that has to write
+// its changes out first. Without O_NONBLOCK, open would wait for that.
+func busy(file *os.File, err error) (*os.File, error) {
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return nil, fmt.Errorf("%w: %w", ErrInUse, err)
+	}
+	return file, err
+}
+
+// canStoreOpen is whether storeOpen works. If not, a file cannot be stored that another
+// program has written.
+const canStoreOpen = true
+
+// storeOpen writes a file to disk that is open for reading.
+func storeOpen(file *os.File) error { return flush(file) }
+
+// storeNames writes the names in dir to disk, and those of the directories that lead to it,
+// which can be as new as a file in it.
+//
+// It goes from each open directory to the one above, because by path, another directory
+// can take the place of any of them.
+func storeNames(dir *folder) error {
+	for at := dir.self; ; {
+		err := flush(at)
+		var above *os.File
+		if err == nil {
+			above, err = openAbove(at)
+		}
+		if at != dir.self {
+			_ = at.Close()
+		}
+		if err != nil || above == nil {
+			return err
+		}
+		at = above
+	}
+}
+
+// openAbove opens the directory above dir. It returns nil if paperflow cannot have created
+// dir there, nor any directory above it: that one is on another file system or not writable.
+func openAbove(dir *os.File) (*os.File, error) {
+	atStep("opening above")
+	fd, err := unix.Openat(int(dir.Fd()), "..", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	for err == unix.EINTR {
+		fd, err = unix.Openat(int(dir.Fd()), "..", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	}
+	if errors.Is(err, fs.ErrPermission) && errors.Is(unix.Faccessat(int(dir.Fd()), "..", unix.W_OK, unix.AT_EACCESS), fs.ErrPermission) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("opening the directory above %s: %w", dir.Name(), err)
+	}
+	above := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), ".."))
+	var here, there unix.Stat_t
+	err = errors.Join(unix.Fstat(int(dir.Fd()), &here), unix.Fstat(fd, &there))
+	if err != nil || here.Dev != there.Dev || here.Ino == there.Ino {
+		_ = above.Close()
+		return nil, err
+	}
+	return above, nil
+}
+
+// cannotFlush reports whether err means that a file system does not support flush.
+func cannotFlush(err error) bool {
+	return errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTTY)
+}
 
 // openShared is open for a file that can be open for writing. It does not follow a
 // symbolic link: the error is ErrChanged then.
@@ -36,7 +108,7 @@ func (e entry) openShared() (*os.File, error) {
 			return nil, fmt.Errorf("%s is a symbolic link: %w", e.path(), ErrChanged)
 		}
 		if err != nil {
-			return nil, &os.PathError{Op: "open", Path: e.path(), Err: err}
+			return busy(nil, &os.PathError{Op: "open", Path: e.path(), Err: err})
 		}
 		return os.NewFile(uintptr(fd), e.path()), nil
 	}
