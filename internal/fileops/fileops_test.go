@@ -1601,51 +1601,66 @@ func TestMoveOpenRejectsOtherOpenFile(t *testing.T) {
 
 // What check looks at can change at any time during a move, for example while another move
 // or a slow disk keeps it waiting. Until the document has its name at the destination, that
-// ends the move, and nothing stays there.
+// ends the move, and nothing stays there. The same goes for an original that something else
+// moved, such as another attempt: its copy would be a second one. And another file that took
+// its name is not moved in its place.
 func TestMoveChecksUntilPlaced(t *testing.T) {
 	skipOnOverlay(t)
 	errLate := errors.New("synthetic change")
 	for name, renameFile := range renames {
-		for _, crossDevice := range []bool{false, true} {
-			for _, open := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s, cross-device: %v, open: %v", name, crossDevice, open), func(t *testing.T) {
-					useRename(t, renameFile, crossDevice)
-					refused := 0
-					for changeAt, late := 1, true; late; changeAt++ {
-						src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
-						dst := filepath.Join(dir, "scan.pdf")
-						writeFile(t, src, "document")
-						want := statPath(t, src)
-						steps, placed := 0, false
-						late = false
-						atStep = func(string) {
-							if steps++; steps == changeAt {
-								info, err := os.Lstat(dst)
-								late, placed = true, err == nil && info.Size() != 0
-							}
-						}
-						check := func(fs.FileInfo) error {
-							if late {
-								return errLate
-							}
-							return nil
-						}
-						err := moveChecked(t, src, want, dst, check, open)
-						atStep = func(string) {}
-						if late && !placed {
-							refused++
-							if names := dirNames(t, dir); !errors.Is(err, errLate) || !fileExists(src) || len(names) != 0 {
-								t.Fatalf("step %d: move = %v, destination = %v; want %v and only the original", changeAt, err, names, errLate)
-							}
-						} else if err != nil {
-							t.Fatalf("step %d: %v, want the move to end", changeAt, err)
-						}
-					}
-					if refused < 4 {
-						t.Errorf("only %d steps before the document was placed", refused)
-					}
-				})
+		for n := range 12 {
+			crossDevice, open, change := n&1 != 0, n&2 != 0, []string{"check", "gone", "replaced"}[n/4]
+			if change != "check" && runtime.GOOS == "windows" {
+				continue // an open file cannot be moved in all steps
 			}
+			t.Run(fmt.Sprintf("%s, cross-device: %v, open: %v, %s", name, crossDevice, open, change), func(t *testing.T) {
+				useRename(t, renameFile, crossDevice)
+				refused := 0
+				for changeAt, late := 1, true; late; changeAt++ {
+					src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+					dst := filepath.Join(dir, "scan.pdf")
+					writeFile(t, src, "document")
+					want := statPath(t, src)
+					steps, placed := 0, false
+					late = false
+					atStep = func(string) {
+						if steps++; steps == changeAt {
+							info, err := os.Lstat(dst)
+							late, placed = true, err == nil && info.Size() != 0
+							if placed || change == "check" {
+								return
+							}
+							if err := os.Rename(src, src+".elsewhere"); err != nil {
+								t.Error(err)
+							}
+							if change == "replaced" {
+								writeFile(t, src, "another document")
+							}
+						}
+					}
+					check := func(fs.FileInfo) error {
+						if late && change == "check" {
+							return errLate
+						}
+						return nil
+					}
+					err := moveChecked(t, src, want, dst, check, open)
+					atStep = func(string) {}
+					if late && !placed {
+						refused++
+						// Several errors tell that the original is no longer there.
+						expected := err != nil && (change != "check" || errors.Is(err, errLate))
+						if names := dirNames(t, dir); !expected || fileExists(src) == (change == "gone") || len(names) != 0 {
+							t.Fatalf("step %d: move = %v, destination = %v; want an error and nothing there", changeAt, err, names)
+						}
+					} else if err != nil {
+						t.Fatalf("step %d: %v, want the move to end", changeAt, err)
+					}
+				}
+				if refused < 4 {
+					t.Errorf("only %d steps before the document was placed", refused)
+				}
+			})
 		}
 	}
 }

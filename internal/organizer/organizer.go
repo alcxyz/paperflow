@@ -41,6 +41,9 @@ type Organizer struct {
 	// CheckFile is called with the path of a file whenever CheckDir is, the last time right
 	// before the file is moved. It must not be nil.
 	CheckFile func(path string) error
+	// Moved is called with the path of a file once it is moved, before it is ingested. It
+	// must not be nil.
+	Moved func(path string)
 }
 
 // NewOrganizer creates an Organizer with the given config.
@@ -51,6 +54,7 @@ func NewOrganizer(cfg *config.Config, ingester ingest.Ingester) *Organizer {
 		ingester:  ingester,
 		CheckDir:  func(os.FileInfo) error { return nil },
 		CheckFile: func(string) error { return nil },
+		Moved:     func(string) {},
 	}
 }
 
@@ -143,6 +147,7 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 	}
 
 	log.Printf("sorted %s -> %s", filename, destPath)
+	o.Moved(path)
 
 	// Ingest if applicable.
 	if o.shouldIngest(b, ext) {

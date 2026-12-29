@@ -1176,3 +1176,221 @@ func TestStartTimer_EndsWithWatcher(t *testing.T) {
 		t.Error("the file was processed after the end")
 	}
 }
+
+// Two attempts for one path could copy the same file twice, or one could move the file that
+// the other one is for. The first attempt is held here until the delay of the next event has
+// ended.
+func TestStart_OneAttemptForEachPath(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			w.settleDelay = delay
+			var running, attempts atomic.Int32
+			started, proceed := make(chan struct{}, 10), make(chan struct{})
+			w.organizer.CheckDir = func(os.FileInfo) error {
+				if running.Add(1) > 1 {
+					t.Error("two attempts are running")
+				}
+				defer running.Add(-1)
+				started <- struct{}{}
+				<-proceed
+				return nil
+			}
+			check := w.organizer.CheckFile
+			w.organizer.CheckFile = func(path string) error {
+				err := check(path)
+				if attempts.Add(1) == 1 && (err != nil) != (delay != 0) {
+					t.Errorf("first attempt: %v with a delay of %s", err, delay)
+				}
+				return err
+			}
+			w.scheduleEvent(path)
+			<-started
+			for range 3 {
+				w.scheduleEvent(path)
+			}
+			waitFor(t, 5*time.Second, func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return w.pending[path] != nil && w.pending[path].due
+			})
+			close(proceed)
+			waitFor(t, 5*time.Second, func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return !exists(path) && len(w.pending) == 0 && len(w.running) == 0
+			})
+			w.shutdown()
+		})
+	}
+}
+
+// A new file does not wait until an earlier one with its name has been ingested.
+func TestStart_DoesNotWaitForIngestion(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	w := testWatcher(t, dir)
+	w.settleDelay = 0
+	ingester := &blockingIngester{
+		Ingester: &ingest.DirectoryIngester{Dir: t.TempDir()},
+		started:  make(chan struct{}),
+		finish:   make(chan struct{}),
+	}
+	moved := w.organizer.Moved
+	w.organizer = organizer.NewOrganizer(w.config, ingester)
+	w.organizer.Moved = moved
+	writeTestFile(t, path, []byte("data"))
+	w.scheduleEvent(path)
+	<-ingester.started
+
+	ingester.started = make(chan struct{})
+	writeTestFile(t, path, []byte("new data"))
+	w.scheduleEvent(path)
+	waitFor(t, 5*time.Second, func() bool { return !exists(path) })
+	close(ingester.finish)
+	w.shutdown()
+}
+
+// An attempt whose file is moved must not end the next one when it has ingested that.
+func TestFinish_LeavesNextAttempt(t *testing.T) {
+	w := testWatcher(t, t.TempDir())
+	path := filepath.Join(w.watchDir, "scan.pdf")
+	first, second := &attempt{}, &attempt{}
+	w.running[path] = first
+	w.finish(path, nil) // moved
+	w.running[path] = second
+	w.finish(path, first) // ingested
+	if w.running[path] != second {
+		t.Error("the next attempt was ended")
+	}
+	w.finish(path, second)
+	if len(w.running) != 0 {
+		t.Error("the next attempt is still running")
+	}
+}
+
+// Files whose copy was changed at once are left, but not a new one that arrived meanwhile,
+// which can look the same.
+func TestHandle_PlacedIsNotTheNewFile(t *testing.T) {
+	for _, op := range []fsnotify.Op{fsnotify.Write, fsnotify.Create} {
+		t.Run(op.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			w.settleDelay = 0
+			events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+			go func() { done <- w.loop(events, nil, signals, nil, nil) }()
+			var attempts atomic.Int32
+			w.organizer.CheckDir = func(os.FileInfo) error {
+				if attempts.Add(1) > 1 {
+					return nil
+				}
+				events <- fsnotify.Event{Name: path, Op: op}
+				events <- fsnotify.Event{Name: filepath.Join(dir, "other"), Op: fsnotify.Chmod} // once the first is handled
+				return fileops.ErrPlaced
+			}
+			events <- fsnotify.Event{Name: path, Op: fsnotify.Create}
+			waitFor(t, 5*time.Second, func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return attempts.Load() > 0 && len(w.running) == 0 && len(w.pending) == 0
+			})
+			signals <- os.Interrupt
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			w.shutdown()
+			if left := op == fsnotify.Write; exists(path) != left {
+				t.Errorf("file in place = %v, want %v", !left, left)
+			}
+		})
+	}
+}
+
+// If the directory cannot be listed after lost events, that is tried again.
+func TestLoop_RepeatsFailedRescan(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "watched")
+	mkdirTest(t, dir)
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	var err error
+	if w.root, err = fileops.StatDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	errs, check, signals, done := make(chan error), make(chan time.Time), make(chan os.Signal), make(chan error)
+	go func() { done <- w.loop(nil, errs, signals, check, func() bool { return false }) }()
+
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	errs <- fsnotify.ErrEventOverflow
+	check <- time.Now() // received once the first rescan has failed
+	errs <- errors.New("synthetic")
+	if err := os.Rename(dir+".away", dir); err != nil {
+		t.Fatal(err)
+	}
+	check <- time.Now()
+	waitFor(t, 5*time.Second, func() bool { return !exists(path) })
+	writeTestFile(t, path, []byte("data"))
+	check <- time.Now()
+	signals <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	if w.rescanDue || len(w.pending) != 0 {
+		t.Error("the directory was listed again without need")
+	}
+	w.shutdown()
+}
+
+// A file that has settled is still processed when the watcher stops, also if it has to wait
+// for an earlier attempt. One that is still settling is not.
+func TestShutdown_ProcessesSettledFile(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Millisecond} {
+		for _, settled := range []bool{true, false} {
+			if delay == 0 && !settled {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, settled: %v", delay, settled), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "scan.pdf")
+				writeTestFile(t, path, []byte("data"))
+				w := testWatcher(t, dir)
+				w.settleDelay = delay
+				started, proceed := make(chan struct{}, 10), make(chan struct{})
+				w.organizer.CheckDir = func(os.FileInfo) error {
+					started <- struct{}{}
+					<-proceed
+					return nil
+				}
+				w.scheduleEvent(path)
+				<-started
+				if !settled {
+					w.settleDelay = time.Hour
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, path, []byte("new data"))
+				w.scheduleEvent(path)
+				waitFor(t, 5*time.Second, func() bool {
+					w.mu.Lock()
+					defer w.mu.Unlock()
+					return w.pending[path] != nil && w.pending[path].due == settled
+				})
+				w.cancelPending()
+				close(proceed)
+				w.shutdown()
+				if exists(path) == settled {
+					t.Errorf("file in place = %v, want %v", !settled, settled)
+				}
+			})
+		}
+	}
+}

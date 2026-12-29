@@ -10,9 +10,9 @@ The operating system drops file events when too many arrive at once, and reports
 
 ## Decision
 
-- **Lost events:** list the watch directory again and process its files as if their events had arrived. Files that were already there when paperflow started, and have not changed since, stay where they are. So does a file whose sorted copy was changed at once or could not be checked ([ADR-005](ADR-005-cross-device-move-fallback.md)), until it changes.
+- **Lost events:** list the watch directory again and process its files as if their events had arrived. Files that were already there when paperflow started, and have not changed since, stay where they are. So does a file whose sorted copy was changed at once or could not be checked ([ADR-005](ADR-005-cross-device-move-fallback.md)), until it changes. If the directory cannot be listed, that is tried again once a minute.
 - **Lost directory:** stop with an error and a notification. Paperflow notices this from the event for the directory itself, and checks once a minute that the path still names the directory it started with, because an unmount or a renamed parent directory causes no event. On Windows, renaming the directory itself causes none either. Paperflow makes the same check before it processes a file, on the directory it has opened for a move, and before it lists the directory again, so files in a directory that took its place stay where they are. A listing is read from one open directory, so that no description comes from another one.
-- **Shutdown:** drop files that are still settling, finish the files being processed and archived, then send the notifications. A file that is not due for the archive yet stays in the consume directory ([ADR-014](ADR-014-ingest-archive.md)). A second interrupt ends the process at once.
+- **Shutdown:** drop files that are still settling, finish the files being processed and archived and those that have settled and wait for them, then send the notifications. A file that is not due for the archive yet stays in the consume directory ([ADR-014](ADR-014-ingest-archive.md)). A second interrupt ends the process at once.
 
 ## Alternatives Considered
 

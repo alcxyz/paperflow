@@ -61,7 +61,8 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path st
 	defer to.dir.close()
 
 	last := func() error { return check(from.dir.info) }
-	placed, err := placeFile(from, to, func() error { return from.isUnchanged(want) }, last)
+	still := unchangedAnd(from, want, last)
+	placed, err := placeFile(from, to, still, still)
 	if err == nil {
 		return placed.path(), nil
 	}
@@ -108,7 +109,8 @@ func MoveOpen(in *os.File, want fs.FileInfo, dst string, check CheckDir) (path s
 	defer to.dir.close()
 
 	last := func() error { return check(from.dir.info) }
-	placed, err := placeFile(from, to, func() error { return from.isUnchanged(want) }, last)
+	still := unchangedAnd(from, want, last)
+	placed, err := placeFile(from, to, still, still)
 	if crossDevice(err) {
 		return moveCopy(in, want, nil, from, to, nil, last)
 	}
@@ -180,6 +182,16 @@ func openWith(e entry, sum Sum) (*os.File, error) {
 type CheckDir func(dir fs.FileInfo) error
 
 func noLastCheck() error { return nil }
+
+// unchangedAnd returns a check that src still has the file that want describes, before last.
+func unchangedAnd(src entry, want fs.FileInfo, last func() error) func() error {
+	return func() error {
+		if err := src.isUnchanged(want); err != nil {
+			return err
+		}
+		return last()
+	}
+}
 
 // Describe describes the file at path, including the identity that os.SameFile
 // compares. On Windows, os.Lstat leaves reading the identity to the first
@@ -289,6 +301,11 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 		err = block.check()
 	}
 	if err == nil {
+		if taken == nil {
+			// Something else can have moved the original meanwhile. Its copy must not get a
+			// name then: it would stay as a second one.
+			last = unchangedAnd(src, before, last)
+		}
 		err = copied.place(dst, last)
 	}
 	if err != nil {
