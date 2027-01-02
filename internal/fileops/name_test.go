@@ -106,7 +106,9 @@ func TestMoveChecksName(t *testing.T) {
 			atStep = func(name string) {
 				placed = placed || name == "placed"
 				if n++; n == step+1 && !placed {
-					at = name
+					if at = name; name == "described" {
+						return // only an event shows it then, see TestMoveChecksUntilPlaced
+					}
 					// On Windows, the move can keep others from renaming the file.
 					renamed = changeCase(src, filepath.Join(dir, "PRIVATE.pdf")) == nil
 				}

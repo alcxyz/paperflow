@@ -47,14 +47,14 @@ func TestIsStillWithoutListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := at.isStill(want); err != nil {
-		t.Errorf("isStill = %v", err)
+	if err := at.still(want).run(); err != nil {
+		t.Errorf("still = %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
 	if err := os.Chmod(dir, 0300); err != nil {
 		t.Fatal(err)
 	}
-	if err := at.isStill(want); !errors.Is(err, ErrDirUnknown) {
-		t.Errorf("isStill = %v, want ErrDirUnknown", err)
+	if err := at.still(want).run(); !errors.Is(err, ErrDirUnknown) {
+		t.Errorf("still = %v, want ErrDirUnknown", err)
 	}
 }

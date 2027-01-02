@@ -54,14 +54,13 @@ func takeAndRename(src, dst entry, last lastCheck) error {
 		return err
 	}
 	lost := false
-	// After the other look at files, which can take long on a slow share.
-	err = renameOver(src, dst, last.after(func() error {
+	err = renameOver(src, dst, last.and(lastCheck{files: func() error {
 		info, err := dst.lstat()
 		if lost = errors.Is(err, fs.ErrNotExist) || err == nil && !isReserved(info, empty); lost {
 			return errNameLost
 		}
 		return err
-	}))
+	}}))
 	if err == nil || lost {
 		return err
 	}

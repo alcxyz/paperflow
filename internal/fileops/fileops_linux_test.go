@@ -263,8 +263,6 @@ func testChangedCopy(t *testing.T, placed func(path string) error) {
 			path := filepath.Join(sorted, dirNames(t, sorted)[0])
 			data = mapFile(t, path)
 			data[0] = 'd' // the first write can change the times
-		case "placing":
-			copy(data, "DOC")
 		case "placed":
 			if err := placed(filepath.Join(sorted, "scan.pdf")); err != nil {
 				t.Error(err)
@@ -275,6 +273,7 @@ func testChangedCopy(t *testing.T, placed func(path string) error) {
 		atStep = func(string) {}
 		_ = syscall.Munmap(data)
 	})
+	afterLastCheck(t, func() { copy(data, "DOC") })
 	if _, _, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, ErrPlaced) || fileContent(src) != "document" {
 		t.Errorf("move = %v, original = %q; want %v and the document", err, fileContent(src), ErrPlaced)
 	}

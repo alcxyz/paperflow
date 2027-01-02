@@ -1203,8 +1203,8 @@ func TestStart_OneAttemptForEachPath(t *testing.T) {
 			check := w.organizer.CheckFile
 			w.organizer.CheckFile = func(path string) error {
 				err := check(path)
-				if attempts.Add(1) == 1 && (err != nil) != (delay != 0) {
-					t.Errorf("first attempt: %v with a delay of %s", err, delay)
+				if attempts.Add(1) == 1 && !errors.Is(err, errSuperseded) {
+					t.Errorf("first attempt: %v, want %v", err, errSuperseded)
 				}
 				return err
 			}
@@ -1225,6 +1225,54 @@ func TestStart_OneAttemptForEachPath(t *testing.T) {
 				return !exists(path) && len(w.pending) == 0 && len(w.running) == 0
 			})
 			w.shutdown()
+		})
+	}
+}
+
+// A file can get a name that is excluded while it is processed. On a file system that ignores
+// case, the earlier name still leads to it, so only the event shows that. It counts at each check
+// of an attempt, also without a delay, and the last one is right before the rename.
+func TestCheckSettled_RenameEndsAttempt(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			t.Cleanup(func() { isListed = fileops.IsListed })
+			// It returns the number of checks. An event arrives at one of them, unless that is 0.
+			attempt := func(eventAt int) (checks int, moved bool) {
+				isListed = fileops.IsListed
+				dir := t.TempDir()
+				path := filepath.Join(dir, "private.pdf")
+				writeTestFile(t, path, []byte("data"))
+				w := testWatcher(t, dir)
+				w.settleDelay = delay
+				check := w.organizer.CheckFile
+				w.organizer.CheckFile = func(path string) error {
+					if checks++; checks == eventAt {
+						// What the next attempt finds: no file with that name.
+						isListed = func(string) (bool, error) { return false, nil }
+						w.scheduleEvent(path)
+					}
+					err := check(path)
+					if got := errors.Is(err, errSuperseded); got != (checks == eventAt) {
+						t.Errorf("event at check %d: check %d = %v", eventAt, checks, err)
+					}
+					return err
+				}
+				w.mu.Lock()
+				w.start(path, &pendingEvent{seen: describe(path)})
+				w.mu.Unlock()
+				w.active.Wait()
+				w.shutdown()
+				return checks, !exists(path)
+			}
+			all, moved := attempt(0)
+			if all < 2 || !moved {
+				t.Fatalf("without an event: %d checks, moved = %v", all, moved)
+			}
+			for at := 1; at <= all; at++ {
+				if checks, moved := attempt(at); checks != at || moved {
+					t.Errorf("event at check %d of %d: %d checks, moved = %v; want the attempt to end", at, all, checks, moved)
+				}
+			}
 		})
 	}
 }
@@ -1500,6 +1548,36 @@ func TestRescan_RepeatsForUnknownFile(t *testing.T) {
 // An original that has a sorted copy stays, whatever events come for it and whatever its
 // time is. Only another content, or a file that is added after it was gone, is a new one.
 func TestLeave_OnlyContentTells(t *testing.T) {
+	// Each way in which paperflow can notice that a file is gone.
+	event := func(op fsnotify.Op) func(t *testing.T, w *Watcher, path string) {
+		return func(t *testing.T, w *Watcher, path string) {
+			w.closed = false
+			events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+			go func() { done <- w.loop(events, nil, signals, nil, nil, nil) }()
+			events <- fsnotify.Event{Name: path, Op: op}
+			signals <- os.Interrupt
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			w.cancelPending()
+			clear(w.pending)
+		}
+	}
+	for name, notice := range map[string]func(t *testing.T, w *Watcher, path string){
+		"attempt": func(_ *testing.T, w *Watcher, path string) { w.handleEvent(path) },
+		"remove":  event(fsnotify.Remove),
+		"rename":  event(fsnotify.Rename),
+		"rescan": func(t *testing.T, w *Watcher, _ string) {
+			if !w.rescan() {
+				t.Error("rescan failed")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) { testLeave(t, notice) })
+	}
+}
+
+func testLeave(t *testing.T, notice func(t *testing.T, w *Watcher, path string)) {
 	for _, tt := range []struct {
 		name                 string
 		before, after        int // Create events during the attempt, and once it is over
@@ -1583,7 +1661,7 @@ func TestLeave_OnlyContentTells(t *testing.T) {
 			if err := os.Rename(path, path+".away"); err != nil {
 				t.Fatal(err)
 			}
-			w.handleEvent(path)
+			notice(t, w, path)
 			if err := os.Rename(path+".away", path); err != nil {
 				t.Fatal(err)
 			}
@@ -2071,6 +2149,52 @@ func TestLoop_RecordsEventsFirst(t *testing.T) {
 				}
 				if looks == 0 {
 					t.Error("nothing looked")
+				}
+				w.cancelPending()
+			})
+		}
+	}
+}
+
+// A move can give an original its name back while something looks for it. That is not forgotten.
+func TestForgetGone_KeepsWhatCameBack(t *testing.T) {
+	t.Cleanup(func() { stat, named = fileops.Describe, func() {} })
+	for _, way := range []string{"rename", "remove", "rescan"} {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s known=%v", way, known), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "scan.pdf")
+				w := testWatcher(t, dir)
+				w.settleDelay = time.Hour
+				sum := sha256.Sum256([]byte("document"))
+				if known {
+					w.copied(sum)(&fileops.Left{Path: path, Sum: sum})
+				}
+				back := func() { w.copied(sum)(&fileops.Left{Path: path, Sum: sum}) }
+				named = back
+				if way == "rescan" {
+					w.rescan()
+				} else {
+					looks := 0
+					stat = func(path string) (fs.FileInfo, error) {
+						if looks++; looks == 3 { // the one after the event is recorded
+							back()
+						}
+						return nil, fs.ErrNotExist
+					}
+					events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+					go func() { done <- w.loop(events, nil, signals, nil, nil, nil) }()
+					events <- fsnotify.Event{Name: path, Op: map[string]fsnotify.Op{"rename": fsnotify.Rename, "remove": fsnotify.Remove}[way]}
+					signals <- os.Interrupt
+					if err := <-done; err != nil {
+						t.Error(err)
+					}
+					if looks != 3 {
+						t.Errorf("looked %d times", looks)
+					}
+				}
+				if w.placed["scan.pdf"].left == nil {
+					t.Error("forgotten")
 				}
 				w.cancelPending()
 			})

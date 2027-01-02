@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -382,11 +383,12 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 				w.mu.Unlock()
 			}
 			w.scheduleEvent(event.Name)
-			if event.Has(fsnotify.Remove) {
+			if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 				// Something can be there again. On macOS, this can also be the event for the
 				// empty file that paperflow replaces where a name is taken first.
+				before := w.remembered()
 				if _, err := stat(event.Name); fileops.IsGone(err) {
-					w.forget(filepath.Base(event.Name))
+					w.forgetGone(before, func(name string) bool { return name == filepath.Base(event.Name) })
 				}
 			}
 
@@ -451,16 +453,20 @@ func (w *Watcher) rescan() bool {
 	if w.rootReplaced() {
 		return false // the next check stops Run, unless the directory is back by then
 	}
+	before := w.remembered()
 	entries, err := w.listDir()
 	if err != nil {
 		log.Printf("rescanning %s: %v, trying again in %s", w.watchDir, err, w.rootCheckInterval)
 		return false
 	}
+	// What is gone is forgotten: a later file with the name is new.
+	gone := func(name string) bool { _, ok := entries[name]; return !ok }
 	for name := range w.existing {
-		if _, ok := entries[name]; !ok {
-			delete(w.existing, name) // gone: a later one is new
+		if gone(name) {
+			delete(w.existing, name)
 		}
 	}
+	w.forgetGone(before, gone)
 	complete := true
 	for name, info := range entries {
 		old, ok := w.existing[name]
@@ -648,12 +654,11 @@ func hidden(path string) bool { return strings.HasPrefix(filepath.Base(path), ".
 // checkSettled returns errSuperseded if a newer event has started the delay for path again.
 // What is there now can be another file that looks the same, and is processed after that.
 func (w *Watcher) checkSettled(path string) error {
-	if w.settleDelay == 0 {
-		return nil // whatever is there is processed at once
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if event, ok := w.pending[path]; ok && !event.look {
+	// Without a delay, an event is due at once and only waits for this attempt to end. What is
+	// not due then is a retry.
+	if event, ok := w.pending[path]; ok && !event.look && (event.due || w.settleDelay != 0) {
 		return errSuperseded
 	}
 	if w.examining {
@@ -758,6 +763,26 @@ func (w *Watcher) forget(name string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.placed, name)
+}
+
+// remembered returns what placed has now, for forgetGone.
+func (w *Watcher) remembered() map[string]placedFile {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return maps.Clone(w.placed)
+}
+
+// forgetGone forgets the files that were remembered before a look, and for which gone says
+// that the look did not find them. A move can have given one its name back since the look.
+// That is then remembered anew, and stays.
+func (w *Watcher) forgetGone(before map[string]placedFile, gone func(name string) bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for name, file := range before {
+		if gone(name) && w.placed[name] == file {
+			delete(w.placed, name)
+		}
+	}
 }
 
 // hasCopy reports whether the file at path, described by info, is one that is remembered as

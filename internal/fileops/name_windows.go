@@ -7,6 +7,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// listsOneName reports that isListed looks up one name, as quickly as a look at a file, and not
+// the whole directory.
+const listsOneName = true
+
 // isListed is IsListed for a name in a folder. Windows only lists what the name leads to. That
 // can be several files, because a directory can be set to tell case apart.
 func (e entry) isListed() (bool, error) {

@@ -1022,9 +1022,12 @@ func testMoveCopyKeepsEdit(t *testing.T, step string, leased bool, writer writer
 
 	// The writer may have to wait until the move is done.
 	written := make(chan error, 1)
-	started := false
+	started, claimed := false, false
 	atStep = func(at string) {
-		if at != step {
+		if claimed = claimed || at == "claimed"; claimed && at == "read" {
+			at = "read original"
+		}
+		if at != step || started {
 			return
 		}
 		started = true
@@ -1263,9 +1266,9 @@ func TestMoveOpenReturnsTheSortedFile(t *testing.T) {
 						t.Fatal(err)
 					}
 					changedOriginal = holds(t, filepath.Dir(src), "DOCument")
-					// An empty file there only takes the name, see renameChecked.
-					taken := at == "renaming" && before == ""
-					changedCopy = crossDevice && !taken && fileExists(sorted) && fileContent(sorted) != before
+					// Without content it is no copy: an empty file only takes the name, see
+					// renameChecked.
+					changedCopy = crossDevice && before != "" && fileExists(sorted) && fileContent(sorted) != before
 				}
 				path, got, _, err := MoveOpen(in, statOpen(t, in), sorted, noCheck, nil)
 				atStep = func(string) {}
@@ -1401,7 +1404,7 @@ func TestCopyRejectsReplacedHiddenFile(t *testing.T) {
 }
 
 // A sorted file with another size is not the document, also where all files look the same.
-func TestMoveKeepsOriginalIfOtherSizeWasPlaced(t *testing.T) {
+func TestMoveKeepsOriginalIfOtherFileWasPlaced(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("an open file cannot always be replaced")
 	}
@@ -1409,22 +1412,50 @@ func TestMoveKeepsOriginalIfOtherSizeWasPlaced(t *testing.T) {
 	withoutLeases(t)
 	sameIdentity = func(_, _ fs.FileInfo) bool { return true }
 	t.Cleanup(func() { sameIdentity, atStep = os.SameFile, func(string) {} })
-	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
-	writeFile(t, src, "document")
-	in, err := Open(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = in.Close() }()
-	atStep = func(at string) {
-		if at == "placing" {
-			for _, name := range dirNames(t, dir) {
-				replaceKeepingTime(t, filepath.Join(dir, name), "other")
-			}
+	for _, after := range []bool{false, true} {
+		for name, replace := range map[string]func(t *testing.T, path string){
+			"other size": func(t *testing.T, path string) { replaceKeepingTime(t, path, "other") },
+			"other time": func(t *testing.T, path string) {
+				replaceKeepingTime(t, path, "DOCUMENT")
+				if err := os.Chtimes(path, time.Time{}, time.Now().Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		} {
+			t.Run(fmt.Sprintf("%s after the last check=%v", name, after), func(t *testing.T) {
+				src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+				writeFile(t, src, "document")
+				in, err := Open(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = in.Close() }()
+				act := func() {
+					for _, name := range dirNames(t, dir) {
+						replace(t, filepath.Join(dir, name))
+					}
+				}
+				want := ErrChanged
+				if after {
+					want = ErrPlaced
+					afterLastCheck(t, act)
+				} else {
+					atStep = func(at string) {
+						if at == "placing" {
+							act()
+						}
+					}
+				}
+				_, _, err = moveCopyTo(t, in, filepath.Join(dir, "scan.pdf"))
+				atStep = func(string) {}
+				if !errors.Is(err, want) || fileContent(src) != "document" {
+					t.Errorf("moveCopy = %v, original = %q; want %v and the original", err, fileContent(src), want)
+				}
+				if placed := fileExists(filepath.Join(dir, "scan.pdf")); placed != after {
+					t.Errorf("the other file has the name of the document: %v", placed)
+				}
+			})
 		}
-	}
-	if _, _, err := moveCopyTo(t, in, filepath.Join(dir, "scan.pdf")); !errors.Is(err, ErrPlaced) || fileContent(src) != "document" {
-		t.Errorf("moveCopy = %v, original = %q; want %v and the original", err, fileContent(src), ErrPlaced)
 	}
 }
 
@@ -1628,10 +1659,13 @@ func TestMoveChecksUntilPlaced(t *testing.T) {
 					dst := filepath.Join(dir, "scan.pdf")
 					writeFile(t, src, "document")
 					want := statPath(t, src)
-					steps, placed := 0, false
+					steps, placed, event := 0, false, false
 					late = false
-					atStep = func(string) {
+					atStep = func(at string) {
 						if steps++; steps == changeAt {
+							// During the look at the copy, which comes after the one at the
+							// original, only the event for the change shows it.
+							event = change == "check" || at == "described"
 							info, err := os.Lstat(dst)
 							late, placed = true, err == nil && info.Size() != 0
 							if placed || change == "check" {
@@ -1646,7 +1680,7 @@ func TestMoveChecksUntilPlaced(t *testing.T) {
 						}
 					}
 					check := func(fs.FileInfo) error {
-						if late && change == "check" {
+						if event {
 							return errLate
 						}
 						return nil

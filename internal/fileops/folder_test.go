@@ -83,6 +83,18 @@ func useRename(t *testing.T, renameFile func(src, dst entry, last lastCheck) err
 	}
 }
 
+// afterLastCheck runs act in the instant between the last check and the rename that gives a file
+// its name. Nothing can close that, so what happens then is only noticed afterwards.
+func afterLastCheck(t *testing.T, act func()) {
+	t.Cleanup(func() { rename = renameNew })
+	rename = func(src, dst entry, last lastCheck) error {
+		if strings.HasPrefix(dst.name, hiddenPrefix) {
+			return renameNew(src, dst, last)
+		}
+		return renameNew(src, dst, lastCheck{files: last.run, events: func() error { act(); return nil }})
+	}
+}
+
 // eachMove runs test for every way to move a file.
 func eachMove(t *testing.T, test func(t *testing.T, move func(src, dst string, root fs.FileInfo) error, crossDevice bool)) {
 	skipOnOverlay(t)
@@ -404,9 +416,12 @@ func TestCopyWithChangedHiddenFile(t *testing.T) {
 		{"truncated", "copied", truncate, false},
 		{"rewritten", "copied", rewrite, false},
 		{"replaced", "copied", replace, false},
-		{"truncated right before the rename", "placing", truncate, true},
-		{"rewritten right before the rename", "placing", rewrite, true},
-		{"replaced right before the rename", "placing", replace, true},
+		{"truncated before the last check", "placing", truncate, false},
+		{"rewritten before the last check", "placing", rewrite, false},
+		{"replaced before the last check", "placing", replace, false},
+		{"truncated after the last check", "checked", truncate, true},
+		{"rewritten after the last check", "checked", rewrite, true},
+		{"replaced after the last check", "checked", replace, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -417,6 +432,7 @@ func TestCopyWithChangedHiddenFile(t *testing.T) {
 					return
 				}
 				atStep = func(string) {}
+				time.Sleep(20 * time.Millisecond) // for file systems with coarse times
 				for file := range files(t, dir) {
 					if err := tt.change(filepath.Join(dir, file)); err != nil {
 						t.Error(err)
@@ -424,6 +440,7 @@ func TestCopyWithChangedHiddenFile(t *testing.T) {
 				}
 			}
 			t.Cleanup(func() { atStep = func(string) {} })
+			afterLastCheck(t, func() { atStep("checked") })
 			if _, err := copyPath(src, filepath.Join(dir, "scan.pdf")); err == nil {
 				t.Error("Copy should fail")
 			}
@@ -431,6 +448,58 @@ func TestCopyWithChangedHiddenFile(t *testing.T) {
 				t.Errorf("file with the name of the document: %v, want %v", got, tt.published)
 			}
 		})
+	}
+}
+
+// A program that only sets the time of the hidden copy does not keep the document from Paperless.
+func TestTouchedCopyIsUsed(t *testing.T) {
+	t.Cleanup(func() { atStep = func(string) {} })
+	for _, step := range []string{"copied", "read", "verified", "placing"} {
+		src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+		writeFile(t, src, "document")
+		touched := false
+		atStep = func(at string) {
+			if at != step || touched {
+				return
+			}
+			for _, name := range dirNames(t, dir) {
+				touched = os.Chtimes(filepath.Join(dir, name), time.Time{}, time.Now().Add(time.Hour)) == nil
+			}
+		}
+		path, err := copyPath(src, filepath.Join(dir, "scan.pdf"))
+		if runtime.GOOS == "windows" && !touched {
+			continue // others cannot open it there
+		}
+		if err != nil || !touched || readFile(t, path) != "document" {
+			t.Errorf("touched at %q (%v): Copy = %v", step, touched, err)
+		}
+	}
+}
+
+// A copy that something touches all the time is given up, and does not get its name.
+func TestCopyThatChangesAllTheTime(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("others cannot open the copy")
+	}
+	t.Cleanup(func() { atStep = func(string) {} })
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	times := 0
+	atStep = func(at string) {
+		if at != "verified" {
+			return
+		}
+		if times++; times > 20 {
+			t.Fatal("read again and again")
+		}
+		for _, name := range dirNames(t, dir) {
+			if err := os.Chtimes(filepath.Join(dir, name), time.Time{}, time.Now().Add(time.Duration(times)*time.Hour)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if _, err := copyPath(src, filepath.Join(dir, "scan.pdf")); !errors.Is(err, ErrChanged) || len(dirNames(t, dir)) != 0 {
+		t.Errorf("Copy = %v, directory has %v", err, dirNames(t, dir))
 	}
 }
 

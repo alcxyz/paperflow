@@ -22,18 +22,35 @@ func IsListed(path string) (bool, error) {
 	return entry{dir, filepath.Base(path)}.isListed()
 }
 
-// isStill is isUnchanged after a check of the name: it also returns ErrMoved if the directory
-// does not list that by now, and ErrDirUnknown if that cannot be found out.
-func (e entry) isStill(want fs.FileInfo) error {
-	listed, err := e.isListed()
-	if err != nil {
-		return fmt.Errorf("%w: looking for the name of %s: %w", ErrDirUnknown, e.path(), err)
-	}
-	if !listed {
-		if err := e.is(want); err != nil {
-			return err // it is gone, or another file
+// still checks that the file is the one described by want, was not changed since, and has this
+// name. The error is ErrMoved if the directory does not list that by now, and ErrDirUnknown if
+// that cannot be found out.
+func (e entry) still(want fs.FileInfo) lastCheck {
+	named := func() error {
+		listed, err := e.isListed()
+		if err != nil {
+			return fmt.Errorf("%w: looking for the name of %s: %w", ErrDirUnknown, e.path(), err)
 		}
-		return fmt.Errorf("%s has another name: %w", e.path(), ErrMoved)
+		if !listed {
+			if err := e.is(want); err != nil {
+				return err // it is gone, or another file
+			}
+			return fmt.Errorf("%s has another name: %w", e.path(), ErrMoved)
+		}
+		return nil
 	}
-	return e.isUnchanged(want)
+	look := func() error { return e.isUnchanged(want) }
+	looking := func() error { atStep("looking"); return nil }
+	if listsOneName {
+		// Nothing that look compares shows another name there.
+		return lastCheck{files: all(looking, named, look)}
+	}
+	return lastCheck{
+		long: func() error {
+			err := named()
+			atStep("listed")
+			return err
+		},
+		files: all(looking, look),
+	}
 }

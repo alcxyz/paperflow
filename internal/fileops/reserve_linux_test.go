@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/signal"
@@ -186,8 +187,8 @@ func TestPlaceFileAfterLosingTheName(t *testing.T) {
 	dst := filepath.Join(dir, "scan.pdf")
 	writeFile(t, src, "document")
 	calls := 0
-	placed, err := placeFile(entryAt(t, src), entryAt(t, dst), noLastCheck.run, lastCheck{files: func() error {
-		if calls++; calls > 1 {
+	placed, err := placeFile(entryAt(t, src), entryAt(t, dst), lastCheck{files: func() error {
+		if calls++; calls != 2 { // the second is the first one after a name was taken
 			return nil
 		}
 		return errors.Join(os.Remove(dst), os.WriteFile(dst, []byte("other"), 0644))
@@ -203,23 +204,24 @@ func TestPlaceFileEndsWhenNamesAreLost(t *testing.T) {
 	rename = renameChecked
 	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
 	writeFile(t, src, "document")
-	calls := 0
-	_, err := placeFile(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")), noLastCheck.run, lastCheck{files: func() error {
-		calls++
+	lost := 0
+	_, err := placeFile(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")), lastCheck{files: func() error {
 		for _, name := range dirNames(t, dir) {
+			lost++
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
 				return err
 			}
 		}
 		return nil
 	}})
-	if !errors.Is(err, ErrInUse) || calls != maxLost || !fileExists(src) {
-		t.Errorf("placeFile = %v after %d names, want %v after %d", err, calls, ErrInUse, maxLost)
+	if !errors.Is(err, ErrInUse) || lost != maxLost || !fileExists(src) {
+		t.Errorf("placeFile = %v after %d names, want %v after %d", err, lost, ErrInUse, maxLost)
 	}
 }
 
-// An event can arrive during any look at a file, so the events are checked after all of those,
-// also after the one at the empty file, and nothing but the rename comes after that.
+// What can take long comes first, then a quick look at each file, also at the empty one. An event
+// can arrive during any of that, so the events are checked after it, and nothing but the rename
+// comes after that.
 func TestRenameChecksEventsLast(t *testing.T) {
 	t.Cleanup(func() { renameAt = unix.Renameat })
 	for _, lost := range []bool{false, true} {
@@ -230,25 +232,336 @@ func TestRenameChecksEventsLast(t *testing.T) {
 			steps = append(steps, "rename")
 			return unix.Renameat(a, from, b, to)
 		}
-		err := renameChecked(entryAt(t, src), entryAt(t, dst), lastCheck{
-			files: func() error {
-				steps = append(steps, "files")
-				if lost {
-					return os.Remove(dst)
+		check := func(of string) lastCheck {
+			step := func(name string) func() error {
+				return func() error {
+					steps = append(steps, name+of)
+					return nil
 				}
-				return nil
-			},
-			events: func() error {
-				steps = append(steps, "events")
-				return nil
-			},
-		})
-		want := "files events rename"
+			}
+			return lastCheck{step("long"), step("files"), step("events")}
+		}
+		err := renameChecked(entryAt(t, src), entryAt(t, dst), check("1").and(check("2")).and(lastCheck{files: func() error {
+			if lost {
+				return os.Remove(dst)
+			}
+			return nil
+		}}))
+		want := "long1 long2 files1 files2 events1 events2 rename"
 		if lost {
-			want = "files" // the look at the empty file comes before the events
+			want = "long1 long2 files1 files2" // the look at the empty file comes before the events
 		}
 		if got := strings.Join(steps, " "); got != want || (err != nil) != lost {
 			t.Errorf("name lost = %v: steps = %q, %v; want %q", lost, got, err, want)
+		}
+	}
+}
+
+// Another program changes the copy at any step, also while it is written out or during the last
+// looks at the original, and on file systems without distinct identities. The original must
+// stay. Up to the last check, what the other program leaves must not get the name of the document
+// either. Only a write through a memory mapping can go unnoticed there, if the file system does
+// not show it and it comes after the copy was read in the last check.
+func TestChangedCopyIsNeverUsed(t *testing.T) {
+	skipOnOverlay(t)
+	withoutLeases(t)
+	t.Cleanup(func() { sameIdentity = os.SameFile })
+	var mapped map[string][]byte
+	replace := func(content string, late time.Duration) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) {
+			info, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(t.TempDir(), "other")
+			writeFile(t, other, content)
+			if err := errors.Join(os.Chtimes(other, time.Time{}, info.ModTime().Add(late)), os.Rename(other, path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, change := range []struct {
+		name string
+		act  func(t *testing.T, path string)
+	}{
+		{"other size", replace("other", 0)},
+		{"other time", replace("DOCUMENT", time.Hour)},
+		{"rewritten", func(t *testing.T, path string) {
+			if err := rewrite(path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unreadable", func(t *testing.T, path string) {
+			replace("DOCUMENT", time.Hour)(t, path)
+			if err := os.Chmod(path, 0); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"mapped", func(_ *testing.T, path string) {
+			for _, data := range mapped {
+				copy(data, "DOC")
+			}
+		}},
+	} {
+		for _, identities := range []bool{true, false} {
+			for _, action := range []string{"Copy", "MoveOpen", "MoveFile"} {
+				t.Run(fmt.Sprintf("%s/%s/identities=%v", change.name, action, identities), func(t *testing.T) {
+					shown := change.name != "mapped" || showsMappedWrites(t)
+					sameIdentity = os.SameFile
+					if !identities {
+						sameIdentity = func(_, _ fs.FileInfo) bool { return true }
+					}
+					useRename(t, renameChecked, true)
+					inner := rename
+					seen := map[string]bool{}
+					for step := 0; ; step++ {
+						src, sorted := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+						dst := filepath.Join(sorted, "scan.pdf")
+						writeFile(t, src, "document")
+						root, err := StatDir(filepath.Dir(src))
+						if err != nil {
+							t.Fatal(err)
+						}
+						mapped = map[string][]byte{}
+						// Until the original is about to be taken, which is after the last look at the copy.
+						checked, published, over, taken, unseen, readPlaced, late, n, at := false, false, false, false, false, false, false, 0, ""
+						atStep = func(name string) {
+							over = over || name == "claiming"
+							readPlaced = readPlaced || checked && name == "read"
+							taken = taken || name == "renaming"
+							var path string
+							for _, file := range dirNames(t, sorted) {
+								file = filepath.Join(sorted, file)
+								if info, err := os.Lstat(file); err == nil && info.Size() > 0 {
+									path = file
+								}
+							}
+							if over || path == "" {
+								return
+							}
+							if len(mapped) == 0 && change.name == "mapped" {
+								data := mapFile(t, path)
+								t.Cleanup(func() { _ = syscall.Munmap(data) })
+								data[0] = 'd' // the first write can change the times
+								mapped[path] = data
+							}
+							if n++; n-1 == step {
+								at, published, late = name, checked, readPlaced
+								unseen = !shown && taken && (name == "read" || name == "verified" || name == "listed" || name == "looking" || name == "described")
+								seen[name] = true
+								if change.name == "mapped" || change.name == "rewritten" {
+									time.Sleep(20 * time.Millisecond) // for file systems with coarse times
+								}
+								change.act(t, path)
+							}
+						}
+						rename = func(src, dst entry, last lastCheck) error {
+							if strings.HasPrefix(dst.name, hiddenPrefix) {
+								return inner(src, dst, last)
+							}
+							return inner(src, dst, last.and(lastCheck{events: func() error { checked = true; return nil }}))
+						}
+						if action == "Copy" {
+							_, err = copyPath(src, dst)
+						} else {
+							err = moves[action](src, dst, root)
+						}
+						atStep = func(string) {}
+						if at == "" {
+							if err != nil {
+								t.Errorf("without a change after %d steps: %v", step, err)
+							}
+							break
+						}
+						// After the placed copy was read, it is an edit of a sorted file.
+						if (err == nil || fileContent(src) != "document") && !late {
+							t.Errorf("changed at step %d (%s): %v, original = %q", step, at, err, fileContent(src))
+						}
+						// After another error, the watcher would not try again.
+						if identities && !published && !unseen && !errors.Is(err, ErrChanged) {
+							t.Errorf("changed at step %d (%s): %v, want %v", step, at, err, ErrChanged)
+						}
+						if fileExists(dst) && !published && !unseen {
+							t.Errorf("changed at step %d (%s), and published: %v", step, at, err)
+						}
+					}
+					for _, name := range []string{"flushing", "read", "verified", "described", "placing", "renaming", "placed"} {
+						if !seen[name] {
+							t.Errorf("never changed at %q: %v", name, seen)
+						}
+					}
+					if action != "Copy" && (!seen["listed"] || !seen["looking"]) {
+						t.Errorf("not changed during the last looks at the original: %v", seen)
+					}
+				})
+			}
+		}
+	}
+}
+
+// On FAT, for example, only the directory shows that a file got another name that differs in case.
+// So it is listed after everything else that can take long, also after the copy was read again.
+func TestNameIsCheckedAfterReading(t *testing.T) {
+	skipOnOverlay(t)
+	withoutLeases(t)
+	for _, action := range []string{"MoveOpen", "MoveFile"} {
+		useRename(t, renameChecked, true)
+		inner := rename
+		src := filepath.Join(t.TempDir(), "scan.pdf")
+		writeFile(t, src, "document")
+		root, err := StatDir(filepath.Dir(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var steps []string
+		atStep = func(at string) { steps = append(steps, at) }
+		var before []string
+		rename = func(src, dst entry, last lastCheck) error {
+			if strings.HasPrefix(dst.name, hiddenPrefix) {
+				return inner(src, dst, last)
+			}
+			steps = nil
+			return inner(src, dst, last.and(lastCheck{events: func() error { before = steps; return nil }}))
+		}
+		if err := moves[action](src, filepath.Join(t.TempDir(), "scan.pdf"), root); err != nil {
+			t.Fatal(err)
+		}
+		if read, listed := slices.Index(before, "verified"), slices.Index(before, "listed"); read < 0 || listed < read {
+			t.Errorf("%s: steps of the last check = %q, want the listing after the reading", action, before)
+		}
+	}
+}
+
+// showsMappedWrites reports whether a write through a memory mapping, after the earlier ones
+// were written out, sets the times of the file. It does not on tmpfs, for example.
+func showsMappedWrites(t *testing.T) bool {
+	path := filepath.Join(t.TempDir(), "file")
+	writeFile(t, path, "document")
+	data := mapFile(t, path)
+	defer func() { _ = syscall.Munmap(data) }()
+	data[0] = 'd'
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := Describe(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	data[0] = 'D'
+	after, err := Describe(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return !unchanged(after, before)
+}
+
+// Whatever is renamed, the file is looked at once more after the name at the destination has
+// been taken, which can take long on a share. Another program replaces it here in between.
+func TestRenameChecksSourceLast(t *testing.T) {
+	skipOnOverlay(t)
+	document := func(t *testing.T) string {
+		path := filepath.Join(t.TempDir(), "scan.pdf")
+		writeFile(t, path, "document")
+		return path
+	}
+	move := func(name string) func(t *testing.T, dst string) error {
+		return func(t *testing.T, dst string) error {
+			src := document(t)
+			root, err := StatDir(filepath.Dir(src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return moves[name](src, dst, root)
+		}
+	}
+	copyTo := func(t *testing.T, dst string) (string, Ref, error) {
+		in, err := Open(document(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = in.Close() }()
+		return Copy(in, dst)
+	}
+	armed := true
+	for name, act := range map[string]func(t *testing.T, dst string) error{
+		"MoveOpen": move("MoveOpen"),
+		"MoveFile": move("MoveFile"),
+		"Copy": func(t *testing.T, dst string) error {
+			_, _, err := copyTo(t, dst)
+			return err
+		},
+		"MoveRef": func(t *testing.T, dst string) error {
+			armed = false
+			path, ref, err := copyTo(t, filepath.Join(t.TempDir(), "scan.pdf"))
+			armed = true
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = MoveRef(path, ref, dst)
+			return err
+		},
+		"putBack": func(t *testing.T, dst string) error {
+			writeFile(t, dst, "document")
+			taken, err := claim(entryAt(t, dst))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer taken.close()
+			_, err = taken.putBack()
+			return err
+		},
+	} {
+		for _, crossDevice := range []bool{false, true} {
+			if name == "putBack" && crossDevice {
+				continue // stays in its directory
+			}
+			t.Run(fmt.Sprintf("%s cross-device=%v", name, crossDevice), func(t *testing.T) {
+				useRename(t, renameChecked, crossDevice)
+				armed = true
+				replaced := 0
+				inner := rename
+				rename = func(src, dst entry, last lastCheck) error {
+					if !armed || strings.HasPrefix(dst.name, hiddenPrefix) {
+						return inner(src, dst, last) // what gets a hidden name is only looked at then
+					}
+					atStep = func(at string) {
+						if at != "renaming" {
+							return
+						}
+						if _, err := dst.lstat(); err != nil {
+							t.Errorf("the name is not taken: %v", err)
+						}
+						info, err := src.lstat()
+						if err != nil {
+							t.Fatal(err)
+						}
+						other := filepath.Join(t.TempDir(), "other")
+						writeFile(t, other, "DOCUMENT")
+						if err := errors.Join(os.Chtimes(other, time.Time{}, info.ModTime()), os.Rename(other, src.path())); err != nil {
+							t.Fatal(err)
+						}
+						replaced++
+					}
+					defer func() { atStep = func(string) {} }()
+					return inner(src, dst, last)
+				}
+				dir := t.TempDir()
+				err := act(t, filepath.Join(dir, "scan.pdf"))
+				if err == nil || replaced == 0 {
+					t.Errorf("error = %v, replaced %d times", err, replaced)
+				}
+				for _, file := range dirNames(t, dir) {
+					if !strings.HasPrefix(file, hiddenPrefix) {
+						t.Errorf("%s has %q", file, fileContent(filepath.Join(dir, file)))
+					}
+				}
+			})
 		}
 	}
 }
