@@ -32,7 +32,7 @@ POST /api/documents/post_document/  (API mode)
 - **Configurable type-based sorting** -- files are moved into subdirectories based on extension, fully customizable via config
 - **Date-based structure** -- sorted files are placed in `<type>/<year>/<month>/` based on the file's modification time
 - **Paperless ingestion** -- ingestible file types are forwarded to Paperless-ngx via one of:
-  - `directory` -- copies to a local ingest directory that Paperless watches (written atomically, so Paperless never sees a partial document; on some network shares, an empty file can be there for an instant first)
+  - `directory` -- copies to a local ingest directory that Paperless watches (written atomically, so Paperless never sees a partial document; on some network shares, an empty file can be there first, for as long as it takes to read the document once more)
   - `api` -- uploads directly to the Paperless-ngx REST API, one file at a time and up to 50 MiB each (larger files are sorted but not uploaded)
   - `none` -- sorting only, no ingestion
 - **Collision handling** -- if a file with the same name already exists at the destination, a timestamp suffix is appended (e.g. `invoice_1775660096.pdf`) rather than overwriting it
