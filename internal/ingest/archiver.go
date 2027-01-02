@@ -33,10 +33,11 @@ type Archiver struct {
 	// mu held.
 	active sync.WaitGroup
 
-	// delivering is held for reading while a file is copied to the ingest directory and
-	// scheduled, and for writing while one is archived. Otherwise the end of an earlier delay
-	// could archive a new file with the same name and content before Paperless has seen it.
-	delivering sync.RWMutex
+	// delivering is held while a file is copied to the ingest directory and scheduled, and
+	// while one is archived. Otherwise the end of an earlier delay could archive a new file
+	// with the same name and content before Paperless has seen it, or the earlier one of two
+	// files with the same name could be scheduled last, in place of the other.
+	delivering sync.Mutex
 }
 
 // archival is a document that waits for its delay.
@@ -66,8 +67,8 @@ func NewArchiver(archiveDir string, delayStr string) (*Archiver, error) {
 // Deliver calls copyFile, which makes a file with fileops.Copy, and schedules that file.
 func (a *Archiver) Deliver(copyFile func() (string, fileops.Ref, error)) error {
 	if a != nil {
-		a.delivering.RLock()
-		defer a.delivering.RUnlock()
+		a.delivering.Lock()
+		defer a.delivering.Unlock()
 	}
 	path, ref, err := copyFile()
 	if err != nil {

@@ -9,9 +9,9 @@ import (
 
 // renameNew renames src to dst. The error is fs.ErrExist if dst exists.
 // It calls last right before the rename, and ends with an error of that.
-func renameNew(src, dst entry, last func() error) error {
+func renameNew(src, dst entry, last lastCheck) error {
 	for {
-		if err := last(); err != nil {
+		if err := last.run(); err != nil {
 			return err
 		}
 		err := unix.RenameatxNp(int(src.dir.self.Fd()), src.name, int(dst.dir.self.Fd()), dst.name, unix.RENAME_EXCL)

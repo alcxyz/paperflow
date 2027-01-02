@@ -167,7 +167,7 @@ func TestRenameCheckedLosesTheName(t *testing.T) {
 				time.Sleep(20 * time.Millisecond) // for file systems with coarse times
 				return tt.then(dst)
 			}
-			err := renameChecked(entryAt(t, src), entryAt(t, dst), last)
+			err := renameChecked(entryAt(t, src), entryAt(t, dst), lastCheck{files: last})
 			if errors.Is(err, fs.ErrExist) != tt.lost || (err != nil) != tt.lost || fileExists(src) != tt.lost {
 				t.Errorf("renameChecked = %v, original there: %v; want the name lost: %v", err, fileExists(src), tt.lost)
 			}
@@ -186,12 +186,12 @@ func TestPlaceFileAfterLosingTheName(t *testing.T) {
 	dst := filepath.Join(dir, "scan.pdf")
 	writeFile(t, src, "document")
 	calls := 0
-	placed, err := placeFile(entryAt(t, src), entryAt(t, dst), noLastCheck, func() error {
+	placed, err := placeFile(entryAt(t, src), entryAt(t, dst), noLastCheck.run, lastCheck{files: func() error {
 		if calls++; calls > 1 {
 			return nil
 		}
 		return errors.Join(os.Remove(dst), os.WriteFile(dst, []byte("other"), 0644))
-	})
+	}})
 	if err != nil || readFile(t, dst) != "other" || placed.name == "scan.pdf" || readFile(t, placed.path()) != "document" {
 		t.Errorf("placeFile = %v, %v, other file = %q; want both files", placed.name, err, fileContent(dst))
 	}
@@ -204,7 +204,7 @@ func TestPlaceFileEndsWhenNamesAreLost(t *testing.T) {
 	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
 	writeFile(t, src, "document")
 	calls := 0
-	_, err := placeFile(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")), noLastCheck, func() error {
+	_, err := placeFile(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")), noLastCheck.run, lastCheck{files: func() error {
 		calls++
 		for _, name := range dirNames(t, dir) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
@@ -212,9 +212,188 @@ func TestPlaceFileEndsWhenNamesAreLost(t *testing.T) {
 			}
 		}
 		return nil
-	})
+	}})
 	if !errors.Is(err, ErrInUse) || calls != maxLost || !fileExists(src) {
 		t.Errorf("placeFile = %v after %d names, want %v after %d", err, calls, ErrInUse, maxLost)
+	}
+}
+
+// An event can arrive during any look at a file, so the events are checked after all of those,
+// also after the one at the empty file, and nothing but the rename comes after that.
+func TestRenameChecksEventsLast(t *testing.T) {
+	t.Cleanup(func() { renameAt = unix.Renameat })
+	for _, lost := range []bool{false, true} {
+		src, dst := filepath.Join(t.TempDir(), "scan.pdf"), filepath.Join(t.TempDir(), "scan.pdf")
+		writeFile(t, src, "document")
+		var steps []string
+		renameAt = func(a int, from string, b int, to string) error {
+			steps = append(steps, "rename")
+			return unix.Renameat(a, from, b, to)
+		}
+		err := renameChecked(entryAt(t, src), entryAt(t, dst), lastCheck{
+			files: func() error {
+				steps = append(steps, "files")
+				if lost {
+					return os.Remove(dst)
+				}
+				return nil
+			},
+			events: func() error {
+				steps = append(steps, "events")
+				return nil
+			},
+		})
+		want := "files events rename"
+		if lost {
+			want = "files" // the look at the empty file comes before the events
+		}
+		if got := strings.Join(steps, " "); got != want || (err != nil) != lost {
+			t.Errorf("name lost = %v: steps = %q, %v; want %q", lost, got, err, want)
+		}
+	}
+}
+
+// While a server is gone, nothing shows where the original is. That must not make it a new
+// document once the server is back. The directory of the original fails here from each step
+// until each later one.
+func TestMoveCopyDuringOutage(t *testing.T) {
+	skipOnOverlay(t)
+	t.Cleanup(func() { atStep = func(string) {} })
+	closed := entryAt(t, filepath.Join(t.TempDir(), "gone")).dir
+	closed.close()
+	stayed, hidden := 0, 0
+	for begin := 1; ; begin++ {
+		began := false
+		for end := begin + 1; ; end++ {
+			dir := t.TempDir()
+			src := entryAt(t, filepath.Join(dir, "scan.pdf"))
+			writeFile(t, src.path(), "document")
+			in, err := Open(src.path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			to := entryAt(t, filepath.Join(t.TempDir(), "scan.pdf"))
+			root, self := src.dir.root, src.dir.self
+			restore := func() { src.dir.root, src.dir.self = root, self }
+			steps, ended := 0, false
+			atStep = func(at string) {
+				if steps > 0 || at == "placed" {
+					steps++
+				}
+				switch steps {
+				case begin:
+					src.dir.root, src.dir.self, began = closed.root, closed.self, true
+				case end:
+					restore()
+					ended = true
+				}
+			}
+			_, moved, left, err := moveCopy(in, statOpen(t, in), nil, src, to, nil, noLastCheck, nil)
+			atStep = func(string) {}
+			restore()
+			if err != nil {
+				t.Fatalf("from step %d to %d: %v, want the copy", begin, end, err)
+			}
+			_, _ = moved.Close(), in.Close()
+			for _, name := range dirNames(t, dir) {
+				stayed++
+				if left == nil || left.Sum != sha256.Sum256([]byte("document")) {
+					t.Errorf("from step %d to %d: %s is there, but not returned", begin, end, name)
+				} else if left.Path != "" && left.Path != filepath.Join(dir, name) {
+					t.Errorf("from step %d to %d: returned as %s, but it is %s", begin, end, left.Path, name)
+				} else if name != "scan.pdf" {
+					hidden++
+				}
+			}
+			if !ended {
+				break
+			}
+		}
+		if !began {
+			break
+		}
+	}
+	if stayed == hidden || hidden == 0 {
+		t.Errorf("the original stayed %d times, %d of them hidden, want some of both", stayed, hidden)
+	}
+}
+
+// A server can carry out a rename and then report an error, or fail right after it. The
+// original is returned where it is, whichever rename that was.
+func TestMoveCopyFindsOriginalAfterFailure(t *testing.T) {
+	t.Cleanup(func() { rename, atStep = renameNew, func(string) {} })
+	for _, tt := range []struct {
+		name    string
+		failure error  // of a rename that was carried out
+		back    bool   // whether that is the one that gives the original its name back
+		another bool   // whether another document has that name by then
+		stays   string // start of its name, or "" if that is not known
+	}{
+		{"no look after claiming", nil, false, false, hiddenPrefix},
+		{"server gone after claiming", nil, false, false, ""},
+		{"claiming", unix.EIO, false, false, hiddenPrefix},
+		{"claiming twice", unix.ENOENT, false, false, hiddenPrefix}, // the request was sent again
+		{"putting back", unix.EIO, true, false, "scan.pdf"},
+		{"putting back twice", unix.EEXIST, true, false, "scan.pdf"},
+		{"putting back to another name", unix.EIO, true, true, ""},
+		{"putting back to another name twice", unix.EEXIST, true, true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := entryAt(t, filepath.Join(dir, "scan.pdf"))
+			writeFile(t, src.path(), "document")
+			in, err := Open(src.path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = in.Close() }()
+			requireLease(t, in)
+			gone, root, self := entryAt(t, filepath.Join(t.TempDir(), "gone")).dir, src.dir.root, src.dir.self
+			gone.close()
+			rename = func(from, to entry, last lastCheck) error {
+				if err := renameNew(from, to, last); err != nil || from.dir != src.dir {
+					return err
+				}
+				if claiming := strings.HasPrefix(to.name, hiddenPrefix); claiming == tt.back {
+					return nil
+				}
+				if tt.failure == nil {
+					src.dir.self = gone.self // for the look at the file after the rename
+					if tt.stays == "" {
+						src.dir.root = gone.root // and for any other
+					}
+				}
+				return tt.failure
+			}
+			atStep = func(at string) {
+				if at != "compared" {
+					return
+				}
+				for _, name := range dirNames(t, dir) { // ends the lease, so that the original is put back
+					file, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|unix.O_NONBLOCK, 0)
+					if err == nil {
+						_ = file.Close()
+					} else if !errors.Is(err, unix.EWOULDBLOCK) {
+						t.Error(err)
+					}
+				}
+				if tt.another {
+					writeFile(t, src.path(), "another one")
+				}
+			}
+			_, moved, left, err := moveCopy(in, statOpen(t, in), nil, src, entryAt(t, filepath.Join(t.TempDir(), "scan.pdf")), nil, noLastCheck, nil)
+			src.dir.root, src.dir.self = root, self
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = moved.Close()
+			if left == nil || left.Sum != sha256.Sum256([]byte("document")) || (left.Path == "") != (tt.stays == "") {
+				t.Fatalf("files = %v, returned %v; want the original", dirNames(t, dir), left)
+			}
+			if left.Path != "" && (!strings.HasPrefix(filepath.Base(left.Path), tt.stays) || fileContent(left.Path) != "document") {
+				t.Errorf("files = %v, returned %s", dirNames(t, dir), left.Path)
+			}
+		})
 	}
 }
 
@@ -284,7 +463,7 @@ func TestMoveCopyReturnsOriginal(t *testing.T) {
 							}
 						}
 					}
-					_, moved, left, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, src), entryAt(t, filepath.Join(t.TempDir(), "scan.pdf")), nil, noLastCheck)
+					_, moved, left, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, src), entryAt(t, filepath.Join(t.TempDir(), "scan.pdf")), nil, noLastCheck, nil)
 					atStep = func(string) {}
 					if err == nil {
 						_ = moved.Close()
@@ -296,8 +475,14 @@ func TestMoveCopyReturnsOriginal(t *testing.T) {
 						if same := fileContent(src) == "document"; same != known {
 							t.Errorf("step %d: original has %q, returned = %v", step, fileContent(src), known)
 						}
-					} else if left != nil {
-						t.Errorf("step %d: returned an original after %v that is there: %v", step, err, fileExists(src))
+					} else if left != nil && (err != nil || fileContent(left.Path) != "document") {
+						t.Errorf("step %d: returned %v after %v, which has %q", step, left.Path, err, fileContent(left.Path))
+					} else if err == nil && left == nil && len(dirNames(t, dir)) != 0 {
+						for _, hidden := range dirNames(t, dir) {
+							if fileContent(filepath.Join(dir, hidden)) == "document" {
+								t.Errorf("step %d: %s is there, but not returned", step, hidden)
+							}
+						}
 					}
 					if !acted {
 						break

@@ -539,7 +539,7 @@ func TestHandleEvent_WaitsForUnknownDirectory(t *testing.T) {
 					}
 					return os.Stat(path)
 				}
-				t.Cleanup(func() { statRoot = os.Stat })
+				t.Cleanup(func() { statRoot = fileops.StatDir })
 			}
 			path := filepath.Join(dir, "scan.pdf")
 			writeTestFile(t, path, []byte("data"))
@@ -948,7 +948,7 @@ func TestScheduleEvent_ProcessesOnlySettledFile(t *testing.T) {
 					}
 					return os.Stat(path)
 				}
-				t.Cleanup(func() { statRoot = os.Stat })
+				t.Cleanup(func() { statRoot = fileops.StatDir })
 
 				seen := describe(path)
 				if !late {
@@ -958,7 +958,7 @@ func TestScheduleEvent_ProcessesOnlySettledFile(t *testing.T) {
 					}
 				}
 				w.mu.Lock()
-				w.startTimer(path, seen, time.Millisecond)
+				w.startTimer(path, &pendingEvent{seen: seen}, time.Millisecond)
 				w.mu.Unlock()
 				<-checked
 				w.active.Wait()
@@ -1085,7 +1085,7 @@ func TestHandle_StopsAtNewerEvent(t *testing.T) {
 				at("checking the directory")
 				return os.Stat(path)
 			}
-			t.Cleanup(func() { statRoot = os.Stat })
+			t.Cleanup(func() { statRoot = fileops.StatDir })
 			check := w.organizer.CheckFile
 			w.organizer.CheckFile = func(path string) error {
 				defer at("opening the destination") // it is checked again after that
@@ -1094,7 +1094,7 @@ func TestHandle_StopsAtNewerEvent(t *testing.T) {
 
 			seen := describe(path)
 			w.mu.Lock()
-			w.startTimer(path, seen, time.Millisecond)
+			w.startTimer(path, &pendingEvent{seen: seen}, time.Millisecond)
 			w.mu.Unlock()
 			select {
 			case <-arrived:
@@ -1166,7 +1166,7 @@ func TestStartTimer_EndsWithWatcher(t *testing.T) {
 	w := testWatcher(t, dir)
 	seen := describe(path)
 	w.mu.Lock()
-	w.startTimer(path, seen, time.Millisecond)
+	w.startTimer(path, &pendingEvent{seen: seen}, time.Millisecond)
 	time.Sleep(20 * time.Millisecond) // the timer now waits for mu, as cancelPending does
 	w.closed = true
 	w.mu.Unlock()
@@ -1537,7 +1537,8 @@ func TestLeave_OnlyContentTells(t *testing.T) {
 				events <- fsnotify.Event{Name: path, Op: fsnotify.Chmod} // received once the others are handled
 			}
 			send(tt.before, fsnotify.Create)
-			w.organizer.Moved(path, &fileops.Left{Path: path, Sum: sha256.Sum256([]byte("data"))})
+			w.copied(sha256.Sum256([]byte("data")))(&fileops.Left{Path: path, Sum: sha256.Sum256([]byte("data"))})
+			w.organizer.Moved(path)
 			send(1, fsnotify.Remove) // for something that was there before, since the file is there
 			if tt.added {
 				if err := os.Remove(path); err != nil {
@@ -1604,7 +1605,7 @@ func TestLeave_ComparesAgain(t *testing.T) {
 	w.inUseRetry = time.Hour
 	sum := fileops.Sum(sha256.Sum256([]byte("data")))
 
-	w.leave(&fileops.Left{Path: path, Sum: sum})
+	w.copied(sum)(&fileops.Left{Path: path, Sum: sum})
 	if err := os.Rename(path, path+".away"); err != nil {
 		t.Fatal(err)
 	}
@@ -1666,10 +1667,234 @@ func TestHandle_RepeatsComparison(t *testing.T) {
 	}
 	w := testWatcher(t, dir)
 	w.inUseRetry = time.Hour
-	w.leave(&fileops.Left{Path: path, Sum: sha256.Sum256([]byte("data"))})
+	sum := fileops.Sum(sha256.Sum256([]byte("data")))
+	w.copied(sum)(&fileops.Left{Path: path, Sum: sum})
 	w.handleEvent(path)
 	if w.pending[path] == nil || !exists(path) {
 		t.Errorf("tried again = %v, in place = %v; want both", w.pending[path] != nil, exists(path))
+	}
+	w.shutdown()
+}
+
+// A rescan knows nothing new about a file that is being moved, so it does not end that move,
+// however often it is repeated. A file that it came across is looked at again after that: the
+// event for it can have been lost.
+func TestRescan_KeepsRunningAttempt(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			w := testWatcher(t, dir)
+			w.settleDelay = delay
+			moves := 0
+			check := w.organizer.CheckFile
+			w.organizer.CheckFile = func(path string) error {
+				err := check(path)
+				if err != nil {
+					t.Errorf("the move ends because of a rescan: %v", err)
+				}
+				return err
+			}
+			w.organizer.CheckDir = func(os.FileInfo) error {
+				for range 3 {
+					w.rescan()
+					time.Sleep(5 * time.Millisecond) // longer than the delay
+				}
+				return nil
+			}
+			finish := w.organizer.Moved
+			w.organizer.Moved = func(moved string) {
+				if moves++; moves == 1 {
+					writeTestFile(t, path, []byte("new data")) // without an event
+				}
+				finish(moved)
+			}
+			w.scheduleEvent(path)
+			waitFor(t, 5*time.Second, func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return !exists(path) && len(w.pending) == 0 && len(w.running) == 0
+			})
+			w.shutdown()
+			if moves != 2 {
+				t.Errorf("sorted %d files, want the new one too", moves)
+			}
+		})
+	}
+}
+
+// A file that replaced the one of a running attempt without an event, and that a rescan then
+// came across, is processed also if the watcher stops, as long as it has settled by then. That
+// must not depend on what is waiting for its path already: each of them is for the earlier file.
+func TestRescan_BeforeShutdown(t *testing.T) {
+	before := map[string]func(w *Watcher, path string){
+		"nothing waits":     func(*Watcher, string) {},
+		"an earlier rescan": func(w *Watcher, _ string) { w.rescan() },
+		"an earlier event":  func(w *Watcher, path string) { w.scheduleEvent(path) },
+		"an earlier retry":  func(w *Watcher, path string) { w.retryAfter(path, time.Hour) },
+		"a missing file":    func(w *Watcher, path string) { w.startTimer(path, &pendingEvent{}, w.settleDelay) },
+		"two that have ended": func(w *Watcher, path string) {
+			w.scheduleEvent(path)
+			time.Sleep(3 * w.settleDelay)
+			w.rescan()
+			time.Sleep(3 * w.settleDelay)
+		},
+	}
+	for name, wait := range before {
+		for _, delay := range []time.Duration{0, 10 * time.Millisecond} {
+			t.Run(name+"/"+delay.String(), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "scan.pdf")
+				w := testWatcher(t, dir)
+				w.settleDelay = delay
+				running := &attempt{}
+				w.running[path] = running
+				w.active.Add(1)
+				writeTestFile(t, path, []byte("data"))
+				w.mu.Lock()
+				locked := name == "a missing file"
+				if !locked {
+					w.mu.Unlock()
+				}
+				wait(w, path)
+				if locked {
+					w.mu.Unlock()
+				}
+				writeTestFile(t, path, []byte("new data"))
+				w.rescan()
+				w.rescan()
+				waitFor(t, 5*time.Second, func() bool {
+					w.mu.Lock()
+					defer w.mu.Unlock()
+					return w.pending[path].due
+				})
+				w.cancelPending()
+				w.finish(path, running)
+				w.active.Done()
+				w.shutdown()
+				if exists(path) {
+					t.Error("the new file was not sorted")
+				}
+			})
+		}
+	}
+}
+
+// Two documents with the same content can both lose their originals. A file that cannot be read
+// is none of them, and does not wait for anything.
+func TestHasCopy_SeveralLost(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	sum := fileops.Sum(sha256.Sum256([]byte("data")))
+	first, second := w.copied(sum), w.copied(sum)
+	first(&fileops.Left{Sum: sum})
+	second(&fileops.Left{Sum: sum})
+	locked := filepath.Join(dir, "locked.pdf")
+	writeTestFile(t, locked, []byte("other"))
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := os.Open(locked); err == nil {
+		_ = file.Close() // it can be read here
+	} else if w.handleEvent(locked); exists(locked) {
+		t.Error("the file that cannot be read was not sorted")
+	}
+	for i, name := range []string{"a.pdf", "b.pdf", "c.pdf"} {
+		path := filepath.Join(dir, name)
+		writeTestFile(t, path, []byte("data"))
+		for range 2 { // another event for the same file
+			w.handleEvent(path)
+		}
+		if exists(path) != (i < 2) {
+			t.Errorf("%s in place = %v, want that for two files", name, exists(path))
+		}
+	}
+	w.shutdown()
+}
+
+// Once a document has its copy, its original can appear at any name until the move has ended,
+// for example if it is put back while another document has its name. Nobody may know the name
+// even then. So each file with that content waits, and is compared with what is left.
+func TestHasCopy_WaitsForMove(t *testing.T) {
+	sum := fileops.Sum(sha256.Sum256([]byte("data")))
+	for _, tt := range []struct {
+		name    string
+		content string
+		left    func(path string) *fileops.Left
+		stays   bool
+	}{
+		{"original removed", "data", func(string) *fileops.Left { return nil }, false},
+		{"original put back", "data", func(path string) *fileops.Left { return &fileops.Left{Path: path, Sum: sum} }, true},
+		{"original lost", "data", func(string) *fileops.Left { return &fileops.Left{Sum: sum} }, true},
+		{"another document", "other", func(string) *fileops.Left { return &fileops.Left{Sum: sum} }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan_1.pdf")
+			w := testWatcher(t, dir)
+			w.settleDelay = 0
+			done := w.copied(sum)
+			writeTestFile(t, path, []byte(tt.content))
+			w.scheduleEvent(path)
+			idle := func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return len(w.running) == 0
+			}
+			if tt.content == "data" {
+				time.Sleep(50 * time.Millisecond)
+				if idle() || !exists(path) {
+					t.Error("the file does not wait for the end of the move")
+				}
+			} else {
+				waitFor(t, 5*time.Second, idle) // does not wait
+			}
+			done(tt.left(path))
+			for range 2 {
+				waitFor(t, 5*time.Second, idle)
+				if exists(path) != tt.stays {
+					t.Fatalf("file in place = %v, want %v", !tt.stays, tt.stays)
+				}
+				w.scheduleEvent(path)
+			}
+			waitFor(t, 5*time.Second, idle)
+			if tt.stays { // it can still be added again
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				w.handleEvent(path)
+				writeTestFile(t, path, []byte("data"))
+				w.handleEvent(path)
+				if exists(path) {
+					t.Error("a file that was added again stays")
+				}
+			}
+			w.shutdown()
+		})
+	}
+}
+
+// An event ends the attempt also if a rescan came across the file first, or finds another one
+// after it.
+func TestRescan_DoesNotHideEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Hour
+	w.running[path] = &attempt{}
+	w.rescan()
+	if err := w.checkSettled(path); err != nil {
+		t.Errorf("after a rescan: %v", err)
+	}
+	w.scheduleEvent(path)
+	for range 2 {
+		w.rescan()
+		if err := w.checkSettled(path); !errors.Is(err, errSuperseded) {
+			t.Errorf("after an event: %v, want %v", err, errSuperseded)
+		}
+		writeTestFile(t, path, []byte("new data"))
 	}
 	w.shutdown()
 }

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/alcxyz/paperflow/internal/config"
-	"github.com/alcxyz/paperflow/internal/fileops"
 
 	"golang.org/x/sys/unix"
 )
@@ -48,8 +47,8 @@ func TestRun_SortsDisturbedFileOnce(t *testing.T) {
 	}
 	w.inUseRetry = 50 * time.Millisecond
 	moved, finish := make(chan struct{}, 100), w.organizer.Moved
-	w.organizer.Moved = func(path string, left *fileops.Left) {
-		finish(path, left)
+	w.organizer.Moved = func(path string) {
+		finish(path)
 		moved <- struct{}{}
 	}
 	started := make(chan struct{})

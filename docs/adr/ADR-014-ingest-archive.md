@@ -20,7 +20,7 @@ Configuration:
 
 Archive filenames use a flat layout with timestamp prefix: `20260421-164532_invoice.pdf`. The original organized copy in the watch directory is untouched.
 
-A file is never archived while another one is being copied to the consume directory: the new one could otherwise get the name of an earlier one with the same content, and be archived at the end of the delay of that one.
+Files are copied to the consume directory one at a time, and none is archived meanwhile. A new one could otherwise get the name of an earlier one with the same content, and be archived at the end of the delay of that one. And of two files with the same name, the earlier one could be scheduled last, in place of the other.
 
 If the file is already gone when the timer fires (Paperless consumed and deleted it), the archiver silently skips. On shutdown, a file whose delay has not ended stays in the consume directory, and this is logged. Paperless-ngx may not have seen it yet, above all if it polls the directory, and would never ingest it from the archive.
 

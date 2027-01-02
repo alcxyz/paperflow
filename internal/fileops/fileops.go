@@ -52,8 +52,9 @@ const leaseWait = 64 * time.Millisecond
 // The error is ErrMoved if src names another file by now, or that of check, which is called
 // at the start and again right before src or its copy gets a name at dst.
 //
-// If left is not nil, src was copied but is still there.
-func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path string, left *Left, err error) {
+// If left is not nil, src was copied but is still there. copied is only called if src is
+// copied, and can be nil.
+func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir, copied Copied) (path string, left *Left, err error) {
 	defer reportInUse(&err)
 	from, to, err := openEntries(src, dst, check)
 	if err != nil {
@@ -62,9 +63,9 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path st
 	defer from.dir.close()
 	defer to.dir.close()
 
-	last := func() error { return check(from.dir.info) }
-	still := unchangedAnd(from, want, last)
-	placed, err := placeFile(from, to, still, still)
+	last := lastCheck{events: func() error { return check(from.dir.info) }}
+	still := last.after(func() error { return from.isUnchanged(want) })
+	placed, err := placeFile(from, to, still.run, still)
 	if err == nil {
 		return placed.path(), nil, nil
 	}
@@ -81,7 +82,7 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path st
 		return "", nil, err
 	}
 	defer func() { _ = in.Close() }()
-	path, moved, left, err := moveCopy(in, want, nil, from, to, nil, last)
+	path, moved, left, err := moveCopy(in, want, nil, from, to, nil, last, copied)
 	if err != nil {
 		return "", nil, err
 	}
@@ -97,7 +98,7 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir) (path st
 // The error is ErrMoved when the path of in is gone or names another file: an
 // overlapping move, the user or a newer version has taken it. That other file
 // stays there. An error of check is returned too.
-func MoveOpen(in *os.File, want fs.FileInfo, dst string, check CheckDir) (path string, sorted *os.File, left *Left, err error) {
+func MoveOpen(in *os.File, want fs.FileInfo, dst string, check CheckDir, copied Copied) (path string, sorted *os.File, left *Left, err error) {
 	defer reportInUse(&err)
 	// Another file can have taken the name before it was opened.
 	if err := checkOpened(in, want); err != nil {
@@ -110,11 +111,11 @@ func MoveOpen(in *os.File, want fs.FileInfo, dst string, check CheckDir) (path s
 	defer from.dir.close()
 	defer to.dir.close()
 
-	last := func() error { return check(from.dir.info) }
-	still := unchangedAnd(from, want, last)
-	placed, err := placeFile(from, to, still, still)
+	last := lastCheck{events: func() error { return check(from.dir.info) }}
+	still := last.after(func() error { return from.isUnchanged(want) })
+	placed, err := placeFile(from, to, still.run, still)
 	if crossDevice(err) {
-		return moveCopy(in, want, nil, from, to, nil, last)
+		return moveCopy(in, want, nil, from, to, nil, last, copied)
 	}
 	if err != nil {
 		return "", nil, nil, err
@@ -183,16 +184,32 @@ func openWith(e entry, sum Sum) (*os.File, error) {
 // move. Another one can have taken its place since the file was found.
 type CheckDir func(dir fs.FileInfo) error
 
-func noLastCheck() error { return nil }
+// lastCheck is what has to hold right before a rename. Each of the two can be nil.
+type lastCheck struct {
+	// files looks at files. On a slow share that can take long, and an event for a new file
+	// can arrive meanwhile.
+	files func() error
+	// events only looks at what is in memory, and always comes after files. So nothing that
+	// can take long is between it and the rename.
+	events func() error
+}
 
-// unchangedAnd returns a check that src still has the file that want describes, before last.
-func unchangedAnd(src entry, want fs.FileInfo, last func() error) func() error {
-	return func() error {
-		if err := src.isUnchanged(want); err != nil {
-			return err
+var noLastCheck lastCheck
+
+func (l lastCheck) run() error {
+	for _, check := range []func() error{l.files, l.events} {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
 		}
-		return last()
 	}
+	return nil
+}
+
+// after returns l with one more look at files, after those it has and before the events.
+func (l lastCheck) after(look func() error) lastCheck {
+	return lastCheck{lastCheck{l.files, look}.run, l.events}
 }
 
 // Describe describes the file at path, including the identity that os.SameFile
@@ -259,7 +276,7 @@ func withIdentity(path string, info fs.FileInfo, err error) (fs.FileInfo, error)
 // If taken is not nil, it is the original, which was claimed already and is at src.
 //
 // An original that cannot be removed is no error: the copy is complete.
-func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *claimed, last func() error) (string, *os.File, *Left, error) {
+func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *claimed, last lastCheck, onCopied Copied) (path string, sorted *os.File, left *Left, err error) {
 	block, err := blockWriters(in)
 	if err != nil {
 		return "", nil, nil, err
@@ -308,7 +325,7 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 		if taken == nil {
 			// Something else can have moved the original meanwhile. Its copy must not get a
 			// name then: it would stay as a second one.
-			last = unchangedAnd(src, before, last)
+			last = last.after(func() error { return src.isUnchanged(before) })
 		}
 		err = copied.place(dst, last)
 	}
@@ -318,7 +335,7 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 	}
 
 	atStep("placed")
-	path := copied.at.path()
+	path = copied.at.path()
 	// The check comes last, because writing to a disk can take long.
 	err = storeNames(dst.dir)
 	if err == nil {
@@ -329,31 +346,38 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 		_ = copied.file.Close()
 		return "", nil, nil, fmt.Errorf("%w: %s was copied to %s, but the original stays: %v", ErrPlaced, src.path(), path, err)
 	}
-	var left *Left
+	if onCopied != nil {
+		done := onCopied(copied.sum)
+		defer func() { done(left) }()
+	}
 	if taken == nil {
 		atStep("claiming")
 		// Another file with the same content can have the name by now. It has an event of
 		// its own, and can still be incomplete.
-		if err = src.isUnchanged(before); err == nil {
-			taken, err = claim(src)
-		}
-		if err == nil {
-			defer taken.close()
+		if err = src.isUnchanged(before); err != nil {
+			left = locate(src, before, copied.sum)
+		} else if taken, err = claim(src); err != nil {
+			left = taken.locate(before, copied.sum)
 		} else {
-			left = stillAt(src, before, copied.sum)
+			defer taken.close()
+		}
+		if err != nil {
 			err = fmt.Errorf("the original stays: %w", err)
 		}
 	}
 	if err == nil {
 		left, err = taken.removeOriginal(before, copied.sum)
 	}
-	if errors.Is(err, fs.ErrNotExist) {
+	if left == nil && IsGone(err) {
 		// An overlapping move may have taken it, and hands it on.
 		_ = copied.file.Close()
 		return "", nil, nil, fmt.Errorf("%w: it was copied to %s, but then gone from %s", ErrMoved, path, src.path())
 	}
 	if err != nil {
 		log.Printf("warning: %s was copied to %s, but %v", src.path(), path, err)
+		if left != nil && left.Path != "" && left.Path != src.path() {
+			log.Printf("warning: the original of %s is %s now", path, left.Path)
+		}
 	}
 	return path, copied.file, left, nil
 }
@@ -363,45 +387,82 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 // it has the content of the copy: each attempt would add another copy, without end if the
 // same happens each time.
 type Left struct {
-	Path string // where it is: a free variant of its name if another file has that
-	Sum  Sum    // of the copy
+	// Path is where the original is: at its own name, at a free variant of that if another
+	// file has it, or at a hidden one if it could not be put back. It is empty if that could
+	// not be found out: a server can carry out a rename and report an error, or be gone.
+	Path string
+	Sum  Sum // of the copy
 }
 
-// IsAt reports whether the file at path has the content of the copy.
-func (l *Left) IsAt(path string) (bool, error) {
+// Copied is called once the copy of a document with the checksum sum has its final name, and
+// before its original is touched. From then on, the original can appear under another name at
+// any moment. done is called once no more of that happens: with nil if the original is gone,
+// or is known to be another document.
+type Copied func(sum Sum) (done func(left *Left))
+
+// SumOf returns the checksum of the content of the file at path.
+func SumOf(path string) (Sum, error) {
 	file, err := Open(path)
 	if err != nil {
-		return false, err
+		return Sum{}, err
 	}
 	defer func() { _ = file.Close() }()
-	sum, err := sumOf(file)
-	return err == nil && sum == l.Sum, err
+	return sumOf(file)
 }
 
-// stillAt returns nil if the file at the name of an original, described by want, is not
-// known to be the document with the checksum sum. It is then one to move.
-func stillAt(at entry, want fs.FileInfo, sum Sum) *Left {
-	info, err := at.lstat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != want.Size() {
-		return nil
-	}
-	var got Sum
-	file, err := at.openShared()
-	if err == nil {
-		got, err = sumOf(file)
-		_ = file.Close()
-	}
-	// The times do not count if the content is the same: a program can set them each time.
-	if err == nil && got != sum || err != nil && !info.ModTime().Equal(want.ModTime()) {
+// locate returns nil only if the original, described by want, of the document with the checksum
+// sum is known not to be at a name.
+func locate(at entry, want fs.FileInfo, sum Sum) *Left {
+	if there, err := isAt(at, want, sum); err != nil {
+		return &Left{Sum: sum}
+	} else if !there {
 		return nil
 	}
 	return &Left{at.path(), sum}
 }
 
+// locate is for a file that may or may not have its hidden name: a rename can fail after a
+// server has carried it out. What has the hidden name is returned whatever it is, because
+// nobody sees it there.
+func (c *claimed) locate(want fs.FileInfo, sum Sum) *Left {
+	if _, err := c.at.lstat(); err == nil {
+		return &Left{c.at.path(), sum}
+	} else if !IsGone(err) {
+		return &Left{Sum: sum}
+	}
+	return locate(c.from, want, sum)
+}
+
+// isAt reports whether the document is at a name. If nothing is there, or something else,
+// that is no error. If a look fails, for example because a server is gone for a moment, it is.
+func isAt(at entry, want fs.FileInfo, sum Sum) (bool, error) {
+	info, err := at.lstat()
+	if err == nil && (!info.Mode().IsRegular() || info.Size() != want.Size()) {
+		return false, nil
+	}
+	var got Sum
+	if err == nil {
+		var file *os.File
+		if file, err = at.openShared(); err == nil {
+			got, err = sumOf(file)
+			_ = file.Close()
+		}
+	}
+	if IsGone(err) {
+		return false, nil
+	}
+	// The times do not count: a program can set them each time.
+	return err == nil && got == sum, err
+}
+
+// IsGone reports whether err shows that there is no file. Unlike fs.ErrNotExist, this is not
+// so for a server that cannot be reached, for which Windows has an error of its own.
+func IsGone(err error) bool { return errors.Is(err, fs.ErrNotExist) && !isUnreachable(err) }
+
 // checkUnchanged returns ErrChanged if the file may have changed since before.
 func checkUnchanged(file entry, before fs.FileInfo) error {
 	info, err := file.lstat()
-	if errors.Is(err, fs.ErrNotExist) {
+	if IsGone(err) {
 		return fmt.Errorf("%w: %w", ErrMoved, err)
 	}
 	if err != nil {
@@ -447,7 +508,7 @@ func Copy(in *os.File, dst string) (string, Ref, error) {
 	path := copied.at.path()
 	// Nothing but Paperless-ngx is expected to work on files here, so unlike after a
 	// move, any change is an error. It can already have taken the file.
-	if err := checkSum(copied.at, copied.sum, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := checkSum(copied.at, copied.sum, false); err != nil && !IsGone(err) {
 		return "", Ref{}, fmt.Errorf("%s is not the document: %w", path, err)
 	}
 	return path, Ref{copied.sum, copied.parts, dir.info}, nil
@@ -510,7 +571,7 @@ func MoveRef(src string, ref Ref, dst string) (path string, err error) {
 	if sameVolume(from.dir, to.dir) {
 		return moveClaimed(in, ref, from, to)
 	}
-	path, moved, _, err := moveCopy(in, info, &ref, from, to, nil, noLastCheck)
+	path, moved, _, err := moveCopy(in, info, &ref, from, to, nil, noLastCheck, nil)
 	if err != nil {
 		return "", err
 	}
@@ -535,7 +596,7 @@ func moveClaimed(in *os.File, ref Ref, src, dst entry) (string, error) {
 	defer allow()
 	atStep("claiming")
 	taken, err := claim(src)
-	if errors.Is(err, fs.ErrNotExist) {
+	if IsGone(err) {
 		return "", fmt.Errorf("%w: %w", ErrMoved, err)
 	}
 	if err != nil {
@@ -574,7 +635,7 @@ func (c *claimed) move(want fs.FileInfo, ref Ref, dst entry) (string, error) {
 	}
 	// For example two mounts of one file system. The file is copied from its hidden name:
 	// Paperless-ngx would ingest it again if it got the earlier one back.
-	path, moved, _, err := moveCopy(c.file, c.info, &ref, c.at, dst, c, noLastCheck)
+	path, moved, _, err := moveCopy(c.file, c.info, &ref, c.at, dst, c, noLastCheck, nil)
 	if err != nil {
 		return "", err
 	}
@@ -587,8 +648,8 @@ func (c *claimed) move(want fs.FileInfo, ref Ref, dst entry) (string, error) {
 // checksum is that of the original when it was copied: the copy itself may have been
 // changed since by a program that works on sorted files.
 //
-// Otherwise it is put back, which also makes a watcher of the directory see it as new, and
-// returned if it is still the document.
+// Otherwise it is put back, which also makes a watcher of the directory see it as new. It is
+// returned wherever it is, unless it is known to be another document.
 func (c *claimed) removeOriginal(want fs.FileInfo, sum Sum) (*Left, error) {
 	atStep("claimed")
 	var original *os.File
@@ -602,9 +663,14 @@ func (c *claimed) removeOriginal(want fs.FileInfo, sum Sum) (*Left, error) {
 	if err != nil {
 		back, backErr := c.putBack()
 		if backErr != nil {
-			return nil, fmt.Errorf("the original is kept as %s: %v, %v", c.at.path(), err, backErr)
+			err = fmt.Errorf("the original stays: %v; putting it back from %s: %v", err, c.at.path(), backErr)
+			left := c.locate(want, sum)
+			if left == nil {
+				left = &Left{Sum: sum} // the rename can have been carried out with another name
+			}
+			return left, err
 		}
-		left := stillAt(back, want, sum)
+		left := locate(back, want, sum)
 		if left == nil {
 			return nil, fmt.Errorf("the original stays as a new file: %v", err)
 		}
@@ -613,7 +679,11 @@ func (c *claimed) removeOriginal(want fs.FileInfo, sum Sum) (*Left, error) {
 	// Open until the file is gone, to keep writers out.
 	defer func() { _ = original.Close() }()
 	if err := c.at.removeOnly(original); err != nil {
-		return nil, fmt.Errorf("the original is kept as %s: %v", c.at.path(), err)
+		err = fmt.Errorf("the original could not be removed: %v", err)
+		if _, lookErr := c.at.lstat(); IsGone(lookErr) {
+			return nil, err
+		}
+		return &Left{c.at.path(), sum}, err
 	}
 	return nil, nil
 }
@@ -755,29 +825,23 @@ type claimed struct {
 	file     *os.File // open for reading; can be nil, see hold
 }
 
-// claim renames src to an unused hidden name in the same directory. The error is
-// fs.ErrNotExist only if there was no file src.
+// claim renames src to a new hidden name in the same directory. If there was no file src,
+// IsGone is true for the error. After an error, the result only has the hidden name, and the
+// file can be there: a server can carry out a rename and report an error. So claim does not
+// try another name.
 func claim(src entry) (*claimed, error) {
-	for range maxAttempts {
-		taken := &claimed{at: entry{src.dir, hiddenName()}, from: src}
-		err := rename(src, taken.at, noLastCheck)
-		if errors.Is(err, fs.ErrExist) {
-			continue
-		}
-		if inUse(err) {
-			return nil, fmt.Errorf("%w: %w", ErrInUse, err)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := taken.hold(); err != nil {
-			taken.close()
-			return nil, fmt.Errorf("%s was renamed to %s: %v", src.path(), taken.at.path(), err)
-		}
-		atStep("held")
-		return taken, nil
+	taken := &claimed{at: entry{src.dir, hiddenName()}, from: src}
+	if err := rename(src, taken.at, noLastCheck); inUse(err) {
+		return taken, fmt.Errorf("%w: %w", ErrInUse, err)
+	} else if err != nil {
+		return taken, err
 	}
-	return nil, fmt.Errorf("claiming %s: too many collisions", src.path())
+	if err := taken.hold(); err != nil {
+		taken.close()
+		return taken, fmt.Errorf("%s was renamed to %s: %v", src.path(), taken.at.path(), err)
+	}
+	atStep("held")
+	return taken, nil
 }
 
 // hold describes the file, in one look at its hidden name, and opens it. Whatever the look
@@ -813,9 +877,9 @@ func (c *claimed) close() {
 	}
 }
 
-// putBack gives the file its earlier name again, or a free variant of it, and returns that. Another file
-// that has replaced it at the hidden name stays there, because it must not be taken for a
-// document.
+// putBack gives the file its earlier name again, or a free variant of it, and returns that.
+// Another file that has replaced it at the hidden name stays there, because it must not be
+// taken for a document.
 func (c *claimed) putBack() (entry, error) {
 	return placeFile(c.at, c.from, func() error { return c.at.is(c.info) }, noLastCheck)
 }
@@ -972,7 +1036,7 @@ func (c *tempCopy) discard() { c.at.discard(c.file) }
 
 // place gives the copy its final name. The error is ErrChanged if it does not have the
 // content of the document right before that, or that of last, see placeFile.
-func (c *tempCopy) place(dst entry, last func() error) error {
+func (c *tempCopy) place(dst entry, last lastCheck) error {
 	placed, err := placeFile(c.at, dst, func() (err error) {
 		// Described first, so that checkPlaced notices any change after the check.
 		if c.info, err = c.at.lstat(); err != nil {
@@ -1150,7 +1214,7 @@ var ErrChanged = errors.New("changed while it was copied")
 // (IN_MOVED_TO), unlike a hard link. It calls check before the rename, and does
 // not rename src if that returns an error. The same goes for last, which must be quick:
 // only the rename itself comes after it, and an empty file can already have the name.
-func placeFile(src, dst entry, check, last func() error) (entry, error) {
+func placeFile(src, dst entry, check func() error, last lastCheck) (entry, error) {
 	placeMu.Lock()
 	defer placeMu.Unlock()
 

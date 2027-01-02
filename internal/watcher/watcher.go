@@ -28,7 +28,7 @@ var retryDelay = 5 * time.Second
 
 // Replaced in tests.
 var (
-	statRoot = os.Stat
+	statRoot = fileops.StatDir
 	lstat    = (*os.Root).Lstat
 	newWatch = fsnotify.NewWatcher
 	stat     = fileops.Describe
@@ -73,7 +73,13 @@ type Watcher struct {
 	mu sync.Mutex
 	// placed has the files that are still there although they have a sorted copy, by name.
 	// They are not tried again until their content changes or they are added again.
-	placed  map[string]placedFile
+	placed map[string]placedFile
+	// copies counts the moves that have copied a document and may still touch its original, by
+	// checksum, and moved reports that one has ended. lost counts the originals that can still
+	// be there, but nobody knows at which name. See hasCopy.
+	copies  map[fileops.Sum]int
+	moved   *sync.Cond
+	lost    map[fileops.Sum]int
 	pending map[string]*pendingEvent
 	// running has the attempts that may still move the file at a path. There is only one
 	// at a time for each path: two of them could take the same file, or one of them a file
@@ -100,6 +106,10 @@ type pendingEvent struct {
 	timer *time.Timer // nil until the file has been described
 	seen  fs.FileInfo // the file when the delay started
 	due   bool        // the delay has ended, but an earlier attempt is still running
+	// look is whether there was no event, but a rescan came across the path. That says
+	// nothing about the file, so it must not end an attempt: a rescan that is repeated could
+	// otherwise keep a large file from ever being copied.
+	look bool
 }
 
 // attempt is a call of handle.
@@ -152,15 +162,14 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		pending:           make(map[string]*pendingEvent),
 		running:           make(map[string]*attempt),
 		placed:            make(map[string]placedFile),
+		copies:            make(map[fileops.Sum]int),
+		lost:              make(map[fileops.Sum]int),
 	}
+	w.moved = sync.NewCond(&w.mu)
 	w.organizer.CheckDir = w.checkDir
 	w.organizer.CheckFile = w.checkSettled
-	w.organizer.Moved = func(path string, left *fileops.Left) {
-		if left != nil {
-			w.leave(left)
-		}
-		w.finish(path, nil)
-	}
+	w.organizer.Copied = w.copied
+	w.organizer.Moved = func(path string) { w.finish(path, nil) }
 	return w, nil
 }
 
@@ -347,7 +356,7 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			if event.Has(fsnotify.Remove) {
 				// Something can be there again. On macOS, this can also be the event for the
 				// empty file that paperflow replaces where a name is taken first.
-				if _, err := stat(event.Name); errors.Is(err, fs.ErrNotExist) {
+				if _, err := stat(event.Name); fileops.IsGone(err) {
 					w.forget(filepath.Base(event.Name))
 				}
 			}
@@ -440,15 +449,22 @@ func (w *Watcher) rescan() bool {
 		if ok && (old == nil || old.Size() == info.Size() && old.ModTime().Equal(info.ModTime())) {
 			continue // unchanged, or not known to have changed
 		}
-		// One that is waiting already stays as it is: starting its delay again each minute,
-		// while another file cannot be examined, could keep it from ever ending.
 		path := filepath.Join(w.watchDir, name)
 		w.mu.Lock()
-		_, waiting := w.pending[path]
-		w.mu.Unlock()
-		if !waiting {
-			w.scheduleEvent(path)
+		waiting := w.pending[path]
+		// One that waits for the file as it is now stays: starting its delay again each
+		// minute, while another file cannot be examined, could keep it from ever ending. For
+		// another one, the delay has to start again, as it would with its event.
+		same := waiting != nil && (info == nil || waiting.seen != nil && fileops.Unchanged(info, waiting.seen))
+		if !same && !w.closed {
+			next := &pendingEvent{seen: info, look: true}
+			if waiting != nil {
+				waiting.stop()
+				next.look = waiting.look
+			}
+			w.startTimer(path, next, w.settleDelay)
 		}
+		w.mu.Unlock()
 	}
 	return complete
 }
@@ -471,7 +487,7 @@ func (w *Watcher) checkRoot() error {
 		return nil
 	}
 	info, err := statRoot(w.watchDir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil && !fileops.IsGone(err) {
 		return fmt.Errorf("%w %s: %w", fileops.ErrDirUnknown, w.watchDir, err)
 	}
 	if err != nil {
@@ -525,7 +541,7 @@ func (w *Watcher) listDir() (map[string]fs.FileInfo, error) {
 	files := make(map[string]fs.FileInfo)
 	for _, name := range names {
 		info, err := lstat(dir, name)
-		if errors.Is(err, fs.ErrNotExist) {
+		if fileops.IsGone(err) {
 			continue // gone: a later file with that name is a new one
 		}
 		if err != nil {
@@ -557,7 +573,7 @@ func (w *Watcher) scheduleEvent(path string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.closed {
-		w.startTimer(path, seen, w.settleDelay)
+		w.startTimer(path, &pendingEvent{seen: seen}, w.settleDelay)
 	}
 }
 
@@ -569,7 +585,7 @@ func (w *Watcher) checkSettled(path string) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if _, ok := w.pending[path]; ok {
+	if event, ok := w.pending[path]; ok && !event.look {
 		return errSuperseded
 	}
 	return nil
@@ -586,7 +602,7 @@ func (w *Watcher) retryAfter(path string, delay time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if _, ok := w.pending[path]; !ok && !w.closed {
-		w.startTimer(path, seen, delay)
+		w.startTimer(path, &pendingEvent{seen: seen}, delay)
 	}
 }
 
@@ -599,19 +615,22 @@ func describe(path string) fs.FileInfo {
 	return info
 }
 
-// startTimer handles path after delay if it is still as seen then. Another file can have
+// startTimer handles path after delay if it is still as event.seen then. Another file can have
 // taken the name since, or the file can have been changed, and the event for that can come
 // at any time. The caller holds mu.
-func (w *Watcher) startTimer(path string, seen fs.FileInfo, delay time.Duration) {
-	pending := &pendingEvent{seen: seen}
-	pending.timer = time.AfterFunc(delay, func() {
+func (w *Watcher) startTimer(path string, event *pendingEvent, delay time.Duration) {
+	if delay == 0 {
+		w.start(path, event)
+		return
+	}
+	event.timer = time.AfterFunc(delay, func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if !w.closed && w.pending[path] == pending {
-			w.start(path, pending)
+		if !w.closed && w.pending[path] == event {
+			w.start(path, event)
 		}
 	})
-	w.pending[path] = pending
+	w.pending[path] = event
 }
 
 // start handles path now, or as soon as the earlier attempt has ended. Until then, the event
@@ -633,11 +652,25 @@ func (w *Watcher) start(path string, event *pendingEvent) {
 	})
 }
 
-// leave remembers a file that is still there although it has a sorted copy.
-func (w *Watcher) leave(left *fileops.Left) {
+// copied keeps every file with the checksum sum from being moved until the move of the
+// document has ended, and remembers the original if that is still there then.
+func (w *Watcher) copied(sum fileops.Sum) (done func(left *fileops.Left)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.placed[filepath.Base(left.Path)] = placedFile{left: left}
+	w.copies[sum]++
+	return func(left *fileops.Left) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.copies[sum]--; w.copies[sum] == 0 {
+			delete(w.copies, sum)
+		}
+		if left != nil && left.Path != "" {
+			w.placed[filepath.Base(left.Path)] = placedFile{left: left}
+		} else if left != nil {
+			w.lost[sum]++
+		}
+		w.moved.Broadcast()
+	}
 }
 
 // forget is for a file that is gone or has another content. What has its name is new.
@@ -648,13 +681,41 @@ func (w *Watcher) forget(name string) {
 }
 
 // hasCopy reports whether the file at path, described by info, is one that is remembered as
-// placed. For those of leave, only the content decides, each time. Neither events nor times
-// do: paperflow causes events itself when it gives a file its name back, a program that
-// handles new files can set their times, and on Windows a file can change without a trace in
-// them.
+// placed. For an original that was copied, only the content decides, each time. Neither events
+// nor times do: paperflow causes events itself when it gives a file its name back, a program
+// that handles new files can set their times, and on Windows a file can change without a trace
+// in them.
+//
+// Nor does the name decide as long as the original can still get another one. A file with the
+// content of a document that is being moved waits for the end of that move. If the original
+// was lost then, the first file with its content counts as the original.
 func (w *Watcher) hasCopy(path string, info fs.FileInfo) (bool, error) {
 	name := filepath.Base(path)
 	w.mu.Lock()
+	unsure := len(w.copies) != 0 || len(w.lost) != 0
+	w.mu.Unlock()
+	var sum fileops.Sum
+	if unsure {
+		var err error
+		sum, err = fileops.SumOf(path)
+		if errors.Is(err, fs.ErrPermission) {
+			unsure = false // paperflow could read the original, so this is another file
+		} else if err != nil {
+			return false, fmt.Errorf("comparing %s with sorted copies: %w", name, err)
+		}
+	}
+	w.mu.Lock()
+	if unsure {
+		for w.copies[sum] != 0 {
+			w.moved.Wait()
+		}
+		if placed := w.placed[name]; w.lost[sum] != 0 && (placed.left == nil || placed.left.Sum != sum) {
+			if w.lost[sum]--; w.lost[sum] == 0 {
+				delete(w.lost, sum)
+			}
+			w.placed[name] = placedFile{left: &fileops.Left{Path: path, Sum: sum}}
+		}
+	}
 	placed, ok := w.placed[name]
 	w.mu.Unlock()
 	if !ok {
@@ -663,14 +724,17 @@ func (w *Watcher) hasCopy(path string, info fs.FileInfo) (bool, error) {
 	if placed.left == nil {
 		return fileops.Unchanged(info, placed.info), nil
 	}
-	same, err := placed.left.IsAt(path)
-	if err != nil {
-		return false, fmt.Errorf("comparing %s with its sorted copy: %w", name, err)
+	if !unsure {
+		var err error
+		if sum, err = fileops.SumOf(path); err != nil {
+			return false, fmt.Errorf("comparing %s with its sorted copy: %w", name, err)
+		}
 	}
-	if !same {
+	if sum != placed.left.Sum {
 		w.forget(name)
+		return false, nil
 	}
-	return same, nil
+	return true, nil
 }
 
 // finish ends an attempt, or the current one if that is nil, and starts the next one if that
@@ -737,7 +801,7 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 	}
 
 	info, err := fileops.Describe(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if fileops.IsGone(err) {
 		w.forget(filename)
 		return // moved by a prior event
 	}
@@ -804,8 +868,13 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 	}
 	w.notifier.Notify(result)
 	if result.Left != nil {
-		name := filepath.Base(result.Left.Path)
-		log.Printf("%s has a sorted copy, but could not be removed: it stays until its content changes", name)
-		w.notifier.Send("Original kept", fmt.Sprintf("%s was sorted, but the original could not be removed from %s. Compare it with the sorted copy before you delete it.", name, w.watchDir))
+		where := ""
+		if result.Left.Path == "" {
+			where = " It can have another name now, also a hidden one."
+		} else if name := filepath.Base(result.Left.Path); name != filename {
+			where = fmt.Sprintf(" It is called %s now.", name)
+		}
+		log.Printf("%s has a sorted copy, but could not be removed: it stays until its content changes.%s", filename, where)
+		w.notifier.Send("Original kept", fmt.Sprintf("%s was sorted, but the original could not be removed from %s.%s Compare it with the sorted copy before you delete it.", filename, w.watchDir, where))
 	}
 }

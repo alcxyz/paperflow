@@ -22,14 +22,14 @@ var renameAt = unix.Renameat // replaced in tests
 //
 // The empty file is opened for reading only: closing it then causes no IN_CLOSE_WRITE, on
 // which Paperless-ngx would consume it. The rename causes IN_MOVED_TO, as any other.
-func renameChecked(src, dst entry, last func() error) error {
+func renameChecked(src, dst entry, last lastCheck) error {
 	if err := takeAndRename(src, dst, last); err != nil {
 		return &os.LinkError{Op: "rename", Old: src.path(), New: dst.path(), Err: err}
 	}
 	return nil
 }
 
-func takeAndRename(src, dst entry, last func() error) error {
+func takeAndRename(src, dst entry, last lastCheck) error {
 	info, err := src.lstat()
 	if err != nil {
 		return err
@@ -54,17 +54,14 @@ func takeAndRename(src, dst entry, last func() error) error {
 		return err
 	}
 	lost := false
-	err = renameOver(src, dst, func() error {
-		if err := last(); err != nil {
-			return err
-		}
-		// Right before the rename: last can take long on a slow share.
+	// After the other look at files, which can take long on a slow share.
+	err = renameOver(src, dst, last.after(func() error {
 		info, err := dst.lstat()
 		if lost = errors.Is(err, fs.ErrNotExist) || err == nil && !isReserved(info, empty); lost {
 			return errNameLost
 		}
 		return err
-	})
+	}))
 	if err == nil || lost {
 		return err
 	}
@@ -76,10 +73,10 @@ func takeAndRename(src, dst entry, last func() error) error {
 	return err
 }
 
-func renameOver(src, dst entry, last func() error) error {
+func renameOver(src, dst entry, last lastCheck) error {
 	atStep("renaming")
 	for {
-		if err := last(); err != nil {
+		if err := last.run(); err != nil {
 			return err
 		}
 		err := renameAt(int(src.dir.self.Fd()), src.name, int(dst.dir.self.Fd()), dst.name)

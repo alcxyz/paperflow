@@ -44,8 +44,10 @@ type Organizer struct {
 	// before the file is moved. It must not be nil.
 	CheckFile func(path string) error
 	// Moved is called with the path of a file once it is moved, before it is ingested. It
-	// must not be nil. If left is not nil, the file was copied but is still there.
-	Moved func(path string, left *fileops.Left)
+	// must not be nil.
+	Moved func(path string)
+	// Copied is called if a file is copied to another file system. It can be nil.
+	Copied fileops.Copied
 }
 
 // NewOrganizer creates an Organizer with the given config.
@@ -56,7 +58,7 @@ func NewOrganizer(cfg *config.Config, ingester ingest.Ingester) *Organizer {
 		ingester:  ingester,
 		CheckDir:  func(os.FileInfo) error { return nil },
 		CheckFile: func(string) error { return nil },
-		Moved:     func(string, *fileops.Left) {},
+		Moved:     func(string) {},
 	}
 }
 
@@ -134,7 +136,7 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 	// On a name collision, Move appends a timestamp suffix.
 	var sorted *os.File
 	if file != nil {
-		destPath, sorted, result.Left, err = fileops.MoveOpen(file, info, destPath, check)
+		destPath, sorted, result.Left, err = fileops.MoveOpen(file, info, destPath, check, o.Copied)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
 			if sorted != file {
@@ -142,14 +144,14 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 			}
 		}
 	} else {
-		destPath, result.Left, err = fileops.MoveFile(path, info, destPath, check)
+		destPath, result.Left, err = fileops.MoveFile(path, info, destPath, check, o.Copied)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("moving %s to %s: %w", path, destDir, err)
 	}
 
 	log.Printf("sorted %s -> %s", filename, destPath)
-	o.Moved(path, result.Left)
+	o.Moved(path)
 
 	// Ingest if applicable.
 	if o.shouldIngest(b, ext) {

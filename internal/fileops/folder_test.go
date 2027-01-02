@@ -28,7 +28,7 @@ var moves = map[string]func(src, dst string, root fs.FileInfo) error{
 			return err
 		}
 		defer func() { _ = in.Close() }()
-		_, moved, _, err := MoveOpen(in, want, dst, isDir(root))
+		_, moved, _, err := MoveOpen(in, want, dst, isDir(root), nil)
 		if err != nil {
 			return err
 		}
@@ -43,7 +43,7 @@ var moves = map[string]func(src, dst string, root fs.FileInfo) error{
 		if err != nil {
 			return err
 		}
-		_, _, err = MoveFile(src, want, dst, isDir(root))
+		_, _, err = MoveFile(src, want, dst, isDir(root), nil)
 		return err
 	},
 }
@@ -64,10 +64,10 @@ func isDir(root fs.FileInfo) CheckDir {
 
 // useRename makes moves use renameFile. If crossDevice is set, only files of
 // paperflow itself can be renamed, as if the destination were on another file system.
-func useRename(t *testing.T, renameFile func(src, dst entry, last func() error) error, crossDevice bool) {
+func useRename(t *testing.T, renameFile func(src, dst entry, last lastCheck) error, crossDevice bool) {
 	t.Cleanup(func() { atStep, rename, sameVolume = func(string) {}, renameNew, onSameVolume })
 	sameVolume = func(a, b *folder) bool { return !crossDevice && onSameVolume(a, b) }
-	rename = func(src, dst entry, last func() error) error {
+	rename = func(src, dst entry, last lastCheck) error {
 		if crossDevice && src.dir != dst.dir {
 			if runtime.GOOS == "windows" {
 				return syscall.Errno(17)
@@ -522,7 +522,7 @@ func TestMoveKeepsDirectoriesInPlace(t *testing.T) {
 // The caller tries again if it is not known what is in the directory.
 func TestMoveFromUnknownDirectory(t *testing.T) {
 	dir := t.TempDir()
-	if _, _, err := MoveFile(filepath.Join(dir, "missing", "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || errors.Is(err, ErrDirUnknown) {
+	if _, _, err := MoveFile(filepath.Join(dir, "missing", "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck, nil); !errors.Is(err, ErrMoved) || errors.Is(err, ErrDirUnknown) {
 		t.Errorf("Move from a missing directory = %v, want %v", err, ErrMoved)
 	}
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
@@ -533,14 +533,14 @@ func TestMoveFromUnknownDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
-	if _, _, err := MoveFile(filepath.Join(locked, "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrDirUnknown) {
+	if _, _, err := MoveFile(filepath.Join(locked, "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck, nil); !errors.Is(err, ErrDirUnknown) {
 		t.Errorf("Move from a locked directory = %v, want %v", err, ErrDirUnknown)
 	}
 }
 
 func TestMoveFromDirectoryThatBecomesUnknown(t *testing.T) {
 	statDir = func(string) (fs.FileInfo, error) { return nil, errors.New("synthetic failure") }
-	t.Cleanup(func() { statDir = os.Stat })
+	t.Cleanup(func() { statDir = StatDir })
 	dir := t.TempDir()
 	src := filepath.Join(dir, "scan.pdf")
 	writeFile(t, src, "document")

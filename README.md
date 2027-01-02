@@ -309,7 +309,7 @@ If a sorted folder is on another disk or a network share than the watch director
 - On FAT, exFAT, some network shares and in-memory folders, a change that another program makes to a file at the very moment it is moved can be lost. A longer `settle_delay` makes this less likely.
 - Some drives and shares cannot confirm that a file is stored. If one of them fails right after the move, the document can be lost.
 
-If another program keeps the original from being removed, the file is still sorted and ingested once. paperflow then leaves the original where it is, tells you in a notification, and does not sort it again unless its content changes or you remove it and add it again. Compare it with the sorted copy before you delete it: paperflow may not have been able to read it a last time.
+If another program keeps the original from being removed, the file is still sorted and ingested once. paperflow then leaves the original where it is, or under a hidden name if it cannot give it its name back, tells you in a notification, and does not sort it again unless its content changes or you remove it and add it again. Compare it with the sorted copy before you delete it: paperflow may not have been able to read it a last time.
 
 ## Ingest archive (directory mode)
 

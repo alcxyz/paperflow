@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestOpenKeepsWritersOut(t *testing.T) {
@@ -74,7 +76,7 @@ func TestMoveNeverLeavesBothFiles(t *testing.T) {
 				return err
 			}
 			defer func() { _ = in.Close() }()
-			_, sorted, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
+			_, sorted, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck, nil)
 			if err == nil {
 				_ = sorted.Close()
 			}
@@ -216,5 +218,19 @@ func TestMoveCopyRejectsReplacement(t *testing.T) {
 	}
 	if _, _, err := moveCopyTo(t, in, dst); !errors.Is(err, ErrPlaced) || !fileExists(src) {
 		t.Errorf("move = %v, want %v and the original in place", err, ErrPlaced)
+	}
+}
+
+// Go reports a server that cannot be reached as a file that does not exist.
+func TestIsGone(t *testing.T) {
+	for err, want := range map[error]bool{
+		windows.ERROR_FILE_NOT_FOUND: true,
+		windows.ERROR_PATH_NOT_FOUND: true,
+		windows.ERROR_BAD_NETPATH:    false,
+		windows.ERROR_ACCESS_DENIED:  false,
+	} {
+		if got := IsGone(&os.PathError{Op: "open", Path: "scan.pdf", Err: err}); got != want {
+			t.Errorf("IsGone(%v) = %v, want %v", err, got, want)
+		}
 	}
 }

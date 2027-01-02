@@ -22,7 +22,7 @@ type folder struct {
 
 // Replaced in tests.
 var (
-	statDir      = os.Stat
+	statDir      = StatDir
 	sameIdentity = os.SameFile // for files
 )
 
@@ -53,7 +53,7 @@ func (d *folder) close() {
 // confirm returns ErrMoved unless the path of the folder leads to it.
 func (d *folder) confirm() error {
 	info, err := statDir(d.path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil && !IsGone(err) {
 		return err
 	}
 	if err != nil || !os.SameFile(info, d.info) {
@@ -79,7 +79,7 @@ func (e entry) is(want fs.FileInfo) error {
 	if seen != nil {
 		_ = seen.Close()
 	}
-	if errors.Is(err, fs.ErrNotExist) {
+	if IsGone(err) {
 		return fmt.Errorf("%w: %w", ErrMoved, err)
 	}
 	if err != nil {
@@ -126,7 +126,7 @@ func (e entry) discard(file *os.File) {
 func openEntries(src, dst string, check CheckDir) (from, to entry, err error) {
 	atStep("opening source")
 	dir, err := openFolder(filepath.Dir(src))
-	if errors.Is(err, fs.ErrNotExist) {
+	if IsGone(err) {
 		return from, to, fmt.Errorf("%w: %w", ErrMoved, err)
 	}
 	if err != nil {

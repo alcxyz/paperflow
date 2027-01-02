@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -422,4 +423,43 @@ func TestArchiver_KeepsNewDelivery(t *testing.T) {
 	if err := a.Deliver(func() (string, fileops.Ref, error) { return "", fileops.Ref{}, os.ErrPermission }); !errors.Is(err, os.ErrPermission) || len(a.pending) != 0 {
 		t.Errorf("Deliver = %v with %d scheduled, want the error and none", err, len(a.pending))
 	}
+}
+
+// The later one of two files with the same name must also be scheduled last, or the delay of
+// the earlier one would replace its delay.
+func TestArchiver_DeliversOneAtATime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "invoice.pdf")
+	a, err := NewArchiver(t.TempDir(), "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	var second sync.WaitGroup
+	if err := a.Deliver(func() (string, fileops.Ref, error) {
+		second.Go(func() {
+			if err := a.Deliver(func() (string, fileops.Ref, error) {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if a.pending[path] == nil {
+					t.Error("the second file is copied before the first one is scheduled")
+				}
+				order = append(order, "second")
+				return path, fileops.Ref{}, nil
+			}); err != nil {
+				t.Error(err)
+			}
+		})
+		time.Sleep(50 * time.Millisecond) // for the second one to go first if it can
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		order = append(order, "first")
+		return path, fileops.Ref{}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second.Wait()
+	if len(order) != 2 || order[0] != "first" {
+		t.Errorf("order = %v, want the first file first", order)
+	}
+	a.Close()
 }

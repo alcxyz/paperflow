@@ -8,7 +8,7 @@ import (
 
 // renameNew renames src to dst. The error is fs.ErrExist if dst exists.
 // It calls last right before the rename, and ends with an error of that.
-func renameNew(src, dst entry, last func() error) error {
+func renameNew(src, dst entry, last lastCheck) error {
 	from, err := windows.UTF16PtrFromString(longPath(src.realPath()))
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: src.path(), New: dst.path(), Err: err}
@@ -17,7 +17,7 @@ func renameNew(src, dst entry, last func() error) error {
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: src.path(), New: dst.path(), Err: err}
 	}
-	if err := last(); err != nil {
+	if err := last.run(); err != nil {
 		return err
 	}
 	// Without MOVEFILE_REPLACE_EXISTING, an existing dst is an error.

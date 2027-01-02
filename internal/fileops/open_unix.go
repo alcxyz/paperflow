@@ -134,6 +134,9 @@ func openSelf(dir *folder) (*os.File, error) { return dir.root.Open(".") }
 // inUse reports whether err means that another program has the file open.
 func inUse(error) bool { return false }
 
+// isUnreachable is for Windows: a server that is gone has other errors here than a missing file.
+func isUnreachable(error) bool { return false }
+
 // crossDevice reports whether a rename failed because the file has to be copied
 // to another file system. After any other error, copying would fail too, or the
 // original could not be removed, or it is no longer there.

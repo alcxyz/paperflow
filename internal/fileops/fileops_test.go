@@ -328,9 +328,9 @@ func TestMoveCopiesOnlyTheDescribedFile(t *testing.T) {
 					t.Error("a copy was started")
 				}
 			}
-			rename = func(_, _ entry, _ func() error) error { return syscall.EXDEV }
+			rename = func(_, _ entry, _ lastCheck) error { return syscall.EXDEV }
 			if runtime.GOOS == "windows" {
-				rename = func(_, _ entry, _ func() error) error { return syscall.Errno(17) }
+				rename = func(_, _ entry, _ lastCheck) error { return syscall.Errno(17) }
 			}
 			t.Cleanup(func() { atStep, rename = func(string) {}, renameNew })
 			if _, err := Move(src, filepath.Join(sorted, "scan.pdf")); !errors.Is(err, ErrMoved) {
@@ -367,7 +367,7 @@ func TestMoveOpenDoesNotCopyAfterOtherErrors(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { atStep = func(string) {} })
-	if _, _, _, err := MoveOpen(in, statOpen(t, in), filepath.Join(sorted, "scan.pdf"), noCheck); !errors.Is(err, fs.ErrNotExist) {
+	if _, _, _, err := MoveOpen(in, statOpen(t, in), filepath.Join(sorted, "scan.pdf"), noCheck, nil); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("MoveOpen = %v, want %v", err, fs.ErrNotExist)
 	}
 	if names := dirNames(t, sorted); len(names) != 0 {
@@ -401,7 +401,7 @@ func TestRenameNew(t *testing.T) {
 }
 
 // renameWithNewIdentity is a rename on a file system that changes the identity.
-func renameWithNewIdentity(src, dst entry, last func() error) error {
+func renameWithNewIdentity(src, dst entry, last lastCheck) error {
 	if err := renameNew(src, dst, last); err != nil {
 		return err
 	}
@@ -690,7 +690,7 @@ func entryAt(t *testing.T, path string) entry {
 
 func moveCopyTo(t *testing.T, in *os.File, dst string) (string, *os.File, error) {
 	t.Helper()
-	path, moved, _, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil, noLastCheck)
+	path, moved, _, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil, noLastCheck, nil)
 	return path, moved, err
 }
 
@@ -745,7 +745,7 @@ func Move(src, dst string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path, _, err := MoveFile(src, want, dst, noCheck)
+	path, _, err := MoveFile(src, want, dst, noCheck, nil)
 	return path, err
 }
 
@@ -798,7 +798,7 @@ func TestMoveOpen(t *testing.T) {
 				}
 			}
 			go func() {
-				_, _, _, err := MoveOpen(in, want, filepath.Join(sorted, "scan.pdf"), noCheck)
+				_, _, _, err := MoveOpen(in, want, filepath.Join(sorted, "scan.pdf"), noCheck, nil)
 				done <- err
 			}()
 			<-begun
@@ -1072,7 +1072,7 @@ func TestMoveCopyKeepsTheCopy(t *testing.T) {
 	}
 	defer func() { _ = in.Close() }()
 
-	path, moved, err := moveCopyTo(t, in, filepath.Join(sorted, "scan.pdf"))
+	path, moved, left, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, src), entryAt(t, filepath.Join(sorted, "scan.pdf")), nil, noLastCheck, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1081,8 +1081,12 @@ func TestMoveCopyKeepsTheCopy(t *testing.T) {
 	if err != nil || string(data) != "document" || readFile(t, path) != "document" {
 		t.Errorf("returned file = %q, %v; want the copy", data, err)
 	}
-	if names := dirNames(t, dir); len(names) != 1 || readFile(t, filepath.Join(dir, names[0])) != "document" {
-		t.Errorf("source directory = %v, want the original under a hidden name", names)
+	names := dirNames(t, dir)
+	if len(names) != 1 || readFile(t, filepath.Join(dir, names[0])) != "document" {
+		t.Fatalf("source directory = %v, want the original under a hidden name", names)
+	}
+	if left == nil || left.Path != filepath.Join(dir, names[0]) {
+		t.Errorf("returned original = %v, want %s, so that the user is told", left, names[0])
 	}
 }
 
@@ -1263,7 +1267,7 @@ func TestMoveOpenReturnsTheSortedFile(t *testing.T) {
 					taken := at == "renaming" && before == ""
 					changedCopy = crossDevice && !taken && fileExists(sorted) && fileContent(sorted) != before
 				}
-				path, got, _, err := MoveOpen(in, statOpen(t, in), sorted, noCheck)
+				path, got, _, err := MoveOpen(in, statOpen(t, in), sorted, noCheck, nil)
 				atStep = func(string) {}
 				if claimed := slices.Index(steps, "claiming"); changedCopy && (claimed < 0 || changeAt <= claimed) && fileContent(src) != "document" {
 					t.Errorf("MoveOpen = %v, original = %q; want it in place", err, fileContent(src))
@@ -1463,7 +1467,7 @@ func TestMoveLeavesFileThatIsWritten(t *testing.T) {
 				return err
 			}
 			change()
-			_, _, err = MoveFile(src, described, dst, noCheck)
+			_, _, err = MoveFile(src, described, dst, noCheck, nil)
 			return err
 		},
 		"MoveOpen": func(src, dst string, change func()) error {
@@ -1478,7 +1482,7 @@ func TestMoveLeavesFileThatIsWritten(t *testing.T) {
 				}
 			}
 			defer func() { atStep = func(string) {} }()
-			_, sorted, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
+			_, sorted, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck, nil)
 			if err == nil {
 				_ = sorted.Close()
 			}
@@ -1511,7 +1515,7 @@ func TestMoveToOtherFileSystemKeepsDescription(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rename = func(from, to entry, last func() error) error {
+			rename = func(from, to entry, last lastCheck) error {
 				if from.dir.path == to.dir.path {
 					return renameNew(from, to, last)
 				}
@@ -1597,7 +1601,7 @@ func TestMoveOpenRejectsOtherOpenFile(t *testing.T) {
 	if err := errors.Join(os.Rename(src, src+".other"), os.Rename(src+".aside", src)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := MoveOpen(in, want, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || !fileExists(src) {
+	if _, _, _, err := MoveOpen(in, want, filepath.Join(dir, "scan.pdf"), noCheck, nil); !errors.Is(err, ErrMoved) || !fileExists(src) {
 		t.Errorf("MoveOpen = %v, want %v and the file in place", err, ErrMoved)
 	}
 }
@@ -1671,7 +1675,7 @@ func TestMoveChecksUntilPlaced(t *testing.T) {
 func moveChecked(t *testing.T, src string, want fs.FileInfo, dst string, check CheckDir, open bool) error {
 	t.Helper()
 	if !open {
-		_, _, err := MoveFile(src, want, dst, check)
+		_, _, err := MoveFile(src, want, dst, check, nil)
 		return err
 	}
 	in, err := Open(src)
@@ -1679,7 +1683,7 @@ func moveChecked(t *testing.T, src string, want fs.FileInfo, dst string, check C
 		t.Fatal(err)
 	}
 	defer func() { _ = in.Close() }()
-	_, sorted, _, err := MoveOpen(in, want, dst, check)
+	_, sorted, _, err := MoveOpen(in, want, dst, check, nil)
 	if err == nil {
 		_ = sorted.Close()
 	}
