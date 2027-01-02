@@ -41,7 +41,7 @@ POST /api/documents/post_document/  (API mode)
 - **Config check** -- invalid settings are reported at startup instead of failing later
 - **API auth check** -- verifies Paperless API connectivity and token validity before starting the watcher (fails fast on bad credentials)
 - **Settle delay** -- waits until a file has been quiet for `settle_delay` (default `2s`) before processing it, coalescing duplicate filesystem events and giving slow writers time to finish
-- **Exclude patterns** -- glob-based patterns to ignore files (e.g. `*.tmp`, `~$*`)
+- **Exclude patterns** -- glob-based patterns to ignore files (e.g. `*.tmp`, `~$*`), case-sensitive on every system
 - **Interactive setup** -- `paperflow init` walks you through configuration
 - **Service installer** -- `paperflow service install` sets up systemd (Linux), launchd (macOS) or a scheduled task (Windows) automatically
 - **XDG-compliant** -- config stored in `~/.config/paperflow/` (`%AppData%\paperflow\` on Windows)

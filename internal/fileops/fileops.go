@@ -64,7 +64,7 @@ func MoveFile(src string, want fs.FileInfo, dst string, check CheckDir, copied C
 	defer to.dir.close()
 
 	last := lastCheck{events: func() error { return check(from.dir.info) }}
-	still := last.after(func() error { return from.isUnchanged(want) })
+	still := last.after(func() error { return from.isStill(want) })
 	placed, err := placeFile(from, to, still.run, still)
 	if err == nil {
 		return placed.path(), nil, nil
@@ -112,7 +112,7 @@ func MoveOpen(in *os.File, want fs.FileInfo, dst string, check CheckDir, copied 
 	defer to.dir.close()
 
 	last := lastCheck{events: func() error { return check(from.dir.info) }}
-	still := last.after(func() error { return from.isUnchanged(want) })
+	still := last.after(func() error { return from.isStill(want) })
 	placed, err := placeFile(from, to, still.run, still)
 	if crossDevice(err) {
 		return moveCopy(in, want, nil, from, to, nil, last, copied)
@@ -325,7 +325,13 @@ func moveCopy(in *os.File, want fs.FileInfo, ref *Ref, src, dst entry, taken *cl
 		if taken == nil {
 			// Something else can have moved the original meanwhile. Its copy must not get a
 			// name then: it would stay as a second one.
-			last = last.after(func() error { return src.isUnchanged(before) })
+			still := src.isStill
+			if ref != nil {
+				// Paperflow gave this file its name. Some file systems list that with
+				// another form of its characters.
+				still = src.isUnchanged
+			}
+			last = last.after(func() error { return still(before) })
 		}
 		err = copied.place(dst, last)
 	}

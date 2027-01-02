@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1914,4 +1915,333 @@ func TestRescan_KeepsDelays(t *testing.T) {
 		t.Error("the delay was started again")
 	}
 	w.shutdown()
+}
+
+// A path that leads to a file with another name does not get that file moved. What has changed
+// is then found by a rescan.
+func TestHandle_NeedsListedName(t *testing.T) {
+	t.Cleanup(func() { isListed = fileops.IsListed })
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	for name, tt := range map[string]struct {
+		listed, missing bool
+		err             error
+		rescan, retry   bool
+	}{
+		"listed":     {listed: true},
+		"other name": {rescan: true},
+		"unknown":    {err: errors.New("synthetic"), retry: true},
+		"gone":       {missing: true},
+		"no folder":  {err: fs.ErrNotExist, missing: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := testWatcher(t, dir)
+			w.inUseRetry = time.Hour
+			w.placed["scan.pdf"] = placedFile{left: &fileops.Left{}}
+			_ = os.Remove(path)
+			if !tt.missing {
+				writeTestFile(t, path, []byte("document"))
+			}
+			isListed = func(string) (bool, error) { return tt.listed, tt.err }
+			w.handleEvent(path)
+			if exists(path) == (tt.listed || tt.missing) {
+				t.Errorf("file is still there: %v", exists(path))
+			}
+			if got := len(w.otherName) == 1; got != tt.rescan {
+				t.Errorf("rescan = %v", got)
+			}
+			if got := w.pending[path] != nil; got != tt.retry {
+				t.Errorf("tried again: %v", got)
+			}
+			if _, ok := w.placed["scan.pdf"]; ok != tt.retry {
+				t.Errorf("remembered: %v", ok)
+			}
+			w.cancelPending()
+		})
+	}
+}
+
+// After an event with another name, files that have changed are processed, and no others.
+// One that was removed and then added again counts as changed, although it looks the same.
+func TestLoop_RescansAfterOtherName(t *testing.T) {
+	t.Cleanup(func() { isListed, stat = fileops.IsListed, fileops.Describe })
+	dir := t.TempDir()
+	untouched, changed, restored := filepath.Join(dir, "untouched.pdf"), filepath.Join(dir, "changed.pdf"), filepath.Join(dir, "restored.pdf")
+	w := testWatcher(t, dir)
+	w.settleDelay = 20 * time.Millisecond
+	for _, path := range []string{untouched, changed, restored} {
+		writeTestFile(t, path, []byte("document"))
+	}
+	var err error
+	if w.existing, err = w.listDir(); err != nil {
+		t.Fatal(err)
+	}
+	info := w.existing["restored.pdf"]
+	other := filepath.Join(dir, "OTHER~1.PDF") // is never there, but leads to a file
+	isListed = func(path string) (bool, error) {
+		if path == other {
+			return false, nil
+		}
+		return fileops.IsListed(path)
+	}
+	stat = func(path string) (fs.FileInfo, error) {
+		if path == other {
+			return info, nil
+		}
+		return fileops.Describe(path)
+	}
+	events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+	go func() { done <- w.loop(events, nil, signals, nil, nil, nil) }()
+
+	away := filepath.Join(t.TempDir(), "restored.pdf")
+	if err := os.Rename(restored, away); err != nil {
+		t.Fatal(err)
+	}
+	events <- fsnotify.Event{Name: restored, Op: fsnotify.Rename}
+	events <- fsnotify.Event{Name: filepath.Join(dir, ".hidden"), Op: fsnotify.Write} // the first one is handled now
+	waitFor(t, 5*time.Second, func() bool {                                           // and its delay has ended
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.pending[restored] == nil && w.running[restored] == nil
+	})
+	if err := os.Rename(away, restored); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, changed, []byte("new document"))
+	events <- fsnotify.Event{Name: other, Op: fsnotify.Write}
+	waitFor(t, 5*time.Second, func() bool { return !exists(changed) && !exists(restored) })
+	signals <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	w.shutdown()
+	if !exists(untouched) {
+		t.Error("a file that did not change was moved")
+	}
+}
+
+// Whatever an event says counts before anything looks at a file, which can take long.
+func TestLoop_RecordsEventsFirst(t *testing.T) {
+	t.Cleanup(func() { isListed, stat = fileops.IsListed, fileops.Describe })
+	for _, op := range []fsnotify.Op{fsnotify.Create, fsnotify.Write, fsnotify.Rename, fsnotify.Remove} {
+		for _, other := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v other=%v", op, other), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "scan.pdf") // is there again already
+				writeTestFile(t, path, []byte("document"))
+				w := testWatcher(t, dir)
+				w.settleDelay = time.Hour
+				var err error
+				if w.existing, err = w.listDir(); err != nil {
+					t.Fatal(err)
+				}
+				running := &attempt{seen: w.existing["scan.pdf"]}
+				w.running[path] = running
+				event := path
+				if other {
+					event = filepath.Join(dir, "SCAN~1.PDF")
+				}
+				looks := 0
+				look := func() {
+					if looks++; looks > 1 {
+						return
+					}
+					if err := w.checkSettled(path); !errors.Is(err, errSuperseded) {
+						t.Errorf("at the first look: checkSettled = %v", err)
+					}
+					if next := w.pending[path]; next == nil || other && next.seen != running.seen {
+						t.Errorf("at the first look: next attempt = %v", next)
+					}
+					_, known := w.existing["scan.pdf"]
+					if gone := op == fsnotify.Rename || op == fsnotify.Remove; known == (gone && !other) {
+						t.Errorf("at the first look: known from the start = %v", known)
+					}
+					if running.created != (op == fsnotify.Create && !other) {
+						t.Errorf("at the first look: created = %v", running.created)
+					}
+				}
+				isListed = func(path string) (bool, error) { look(); return fileops.IsListed(path) }
+				stat = func(path string) (fs.FileInfo, error) { look(); return fileops.Describe(path) }
+				events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+				go func() { done <- w.loop(events, nil, signals, nil, nil, nil) }()
+				events <- fsnotify.Event{Name: event, Op: op}
+				signals <- os.Interrupt
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+				if looks == 0 {
+					t.Error("nothing looked")
+				}
+				w.cancelPending()
+			})
+		}
+	}
+}
+
+// A file that a rescan does not find is new if it is there again later.
+func TestRescan_ForgetsRemovedFiles(t *testing.T) {
+	dir, away := t.TempDir(), t.TempDir()
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Hour
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("document"))
+	var err error
+	if w.existing, err = w.listDir(); err != nil {
+		t.Fatal(err)
+	}
+	for _, move := range [][2]string{{path, path}, {path, filepath.Join(away, "scan.pdf")}, {filepath.Join(away, "scan.pdf"), path}} {
+		if err := os.Rename(move[0], move[1]); err != nil {
+			t.Fatal(err)
+		}
+		if w.pending[path] != nil {
+			t.Error("processed before it was removed")
+		}
+		if !w.rescan() {
+			t.Fatal("rescan failed")
+		}
+	}
+	if w.pending[path] == nil {
+		t.Error("a file that was added again is not processed")
+	}
+	w.cancelPending()
+}
+
+// Until it is known which file an event is for, it counts for every file. If that cannot be
+// found out, each of them waits again.
+func TestScheduleEvent_WithOtherName(t *testing.T) {
+	t.Cleanup(func() { stat, isListed = fileops.Describe, fileops.IsListed })
+	synthetic := errors.New("synthetic")
+	for name, tt := range map[string]struct {
+		event                string
+		listed               bool
+		listErr, statErr     error
+		notExamined, restart bool
+	}{
+		"its own name":  {event: "REPORT.PDF", listed: true},
+		"gone":          {event: "REPORT.PDF", statErr: fs.ErrNotExist},
+		"no folder":     {event: "REPORT.PDF", listErr: fs.ErrNotExist},
+		"other name":    {event: "REPORT.PDF", restart: true},
+		"not listed":    {event: "REPORT.PDF", listErr: synthetic, restart: true},
+		"not described": {event: "REPORT.PDF", statErr: synthetic, restart: true},
+		"hidden":        {event: ".paperflow-1.tmp", notExamined: true},
+	} {
+		for _, state := range []string{"waiting", "running", "running, rescanned"} {
+			t.Run(name+", "+state, func(t *testing.T) {
+				dir := t.TempDir()
+				path, event := filepath.Join(dir, "private report.pdf"), filepath.Join(dir, tt.event)
+				w := testWatcher(t, dir)
+				w.settleDelay = time.Hour
+				earlier := &pendingEvent{timer: time.NewTimer(time.Hour), look: true}
+				if state != "waiting" {
+					w.running[path] = &attempt{}
+				}
+				if state != "running" {
+					w.pending[path] = earlier
+				}
+				examined := false
+				isListed = func(string) (bool, error) {
+					examined = true
+					if state != "waiting" {
+						if err := w.checkSettled(path); !errors.Is(err, errSuperseded) || w.pending[path] == nil {
+							t.Errorf("meanwhile: checkSettled = %v, tried again: %v", err, w.pending[path] != nil)
+						}
+						if state == "running" {
+							w.pending[path].stop()
+							delete(w.pending, path) // for the check after it
+						}
+					}
+					return tt.listed, tt.listErr
+				}
+				stat = func(string) (fs.FileInfo, error) { return nil, tt.statErr }
+				w.scheduleEvent(event)
+				if examined == tt.notExamined {
+					t.Errorf("examined: %v", examined)
+				}
+				if got := errors.Is(w.checkSettled(path), errSuperseded); got != tt.restart {
+					t.Errorf("superseded: %v", got)
+				}
+				next := w.pending[path]
+				if got := next != nil && next != earlier && next.timer != nil && !next.look; got != tt.restart {
+					t.Errorf("the delay started again: %v", got)
+				}
+				if own := w.pending[event]; own == nil || own.timer == nil {
+					t.Error("the file of the event does not wait")
+				}
+				w.cancelPending()
+			})
+		}
+	}
+}
+
+// changeCase renames path to other, which only differs in case. Linux and Wine do nothing if
+// they are asked for that directly.
+func changeCase(path, other string) error {
+	if err := os.Rename(path, other); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() == filepath.Base(path) {
+			between := filepath.Join(filepath.Dir(path), ".between")
+			return errors.Join(os.Rename(path, between), os.Rename(between, other))
+		}
+	}
+	return nil
+}
+
+// In a directory that ignores case, a file that is renamed to another case is only processed
+// under its new name.
+func TestRun_RenameToOtherCase(t *testing.T) {
+	for _, delay := range []time.Duration{0, 50 * time.Millisecond} {
+		for _, excluded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v excluded=%v", delay, excluded), func(t *testing.T) {
+				dir := t.TempDir()
+				path, renamed := filepath.Join(dir, "private.pdf"), filepath.Join(dir, "PRIVATE.pdf")
+				writeTestFile(t, path, []byte("document"))
+				if !exists(renamed) {
+					t.Skip("needs a directory that ignores case")
+				}
+				w := testWatcher(t, dir)
+				w.settleDelay = delay
+				if excluded {
+					w.config.Exclude.Patterns = []string{"PRIVATE*"}
+				}
+				watches := make(chan *fsnotify.Watcher, 1)
+				newWatch = func() (*fsnotify.Watcher, error) {
+					fsw, err := fsnotify.NewWatcher()
+					watches <- fsw
+					return fsw, err
+				}
+				t.Cleanup(func() { newWatch = fsnotify.NewWatcher })
+				done := make(chan error)
+				go func() { done <- w.Run() }()
+				fsw := <-watches
+				waitFor(t, 5*time.Second, func() bool { return len(fsw.WatchList()) == 1 })
+				if err := changeCase(path, renamed); err != nil {
+					t.Fatal(err)
+				}
+				if !excluded {
+					waitFor(t, 5*time.Second, func() bool { return !exists(renamed) })
+				}
+				time.Sleep(500 * time.Millisecond)
+				w.Stop()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+				if exists(renamed) != excluded {
+					t.Errorf("file is still there: %v", !excluded)
+				}
+				sorted, err := filepath.Glob(filepath.Join(dir, "pdf", "*", "*", "*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if excluded && len(sorted) != 0 || !excluded && (len(sorted) != 1 || filepath.Base(sorted[0]) != "PRIVATE.pdf") {
+					t.Errorf("sorted: %v", sorted)
+				}
+			})
+		}
+	}
 }

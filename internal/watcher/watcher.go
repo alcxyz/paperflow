@@ -32,6 +32,7 @@ var (
 	lstat    = (*os.Root).Lstat
 	newWatch = fsnotify.NewWatcher
 	stat     = fileops.Describe
+	isListed = fileops.IsListed
 	named    = func() {}     // called between reading the names of files and examining them
 	listed   = func() {}     // called between listing the directory and watching it
 	watching = func(bool) {} // called right before (true) and after the watch is added
@@ -67,7 +68,8 @@ type Watcher struct {
 	root fs.FileInfo
 	// eventDir is the path that events have for watchDir.
 	eventDir string
-	// existing describes the entries of watchDir when Run started, by name.
+	// existing describes the entries of watchDir when Run started, by name, without those that
+	// were seen to be gone since. Only the event loop uses it once that runs.
 	existing map[string]fs.FileInfo
 
 	mu sync.Mutex
@@ -86,12 +88,17 @@ type Watcher struct {
 	// that the other one is for.
 	running map[string]*attempt
 	closed  bool // no more files are scheduled
+	// examining is whether an event has arrived, but not yet which file it is for.
+	examining bool
 	// active counts attempts, also while they ingest. It only grows with mu held.
 	active sync.WaitGroup
 
 	// rescanDue is whether events were lost and not every file could be examined since, and
 	// rewatchDue whether the watch may have ended. Only the event loop uses them.
 	rescanDue, rewatchDue bool
+	// otherName asks the event loop for a rescan, because an event was for a file that the
+	// directory lists under another name.
+	otherName chan struct{}
 }
 
 // placedFile has one of the two.
@@ -114,7 +121,8 @@ type pendingEvent struct {
 
 // attempt is a call of handle.
 type attempt struct {
-	created bool // a file was created at the path since it started
+	created bool        // a file was created at the path since it started
+	seen    fs.FileInfo // the file when its delay started
 }
 
 func (p *pendingEvent) stop() {
@@ -164,6 +172,7 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		placed:            make(map[string]placedFile),
 		copies:            make(map[fileops.Sum]int),
 		lost:              make(map[fileops.Sum]int),
+		otherName:         make(chan struct{}, 1),
 	}
 	w.moved = sync.NewCond(&w.mu)
 	w.organizer.CheckDir = w.checkDir
@@ -353,15 +362,13 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			if event.Name == w.watchDir && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 				return errRootLost
 			}
-			if event.Has(fsnotify.Remove) {
-				// Something can be there again. On macOS, this can also be the event for the
-				// empty file that paperflow replaces where a name is taken first.
-				if _, err := stat(event.Name); fileops.IsGone(err) {
-					w.forget(filepath.Base(event.Name))
-				}
-			}
-			if event.Op&(fsnotify.Create|fsnotify.Rename|fsnotify.Write) == 0 {
+			if event.Op&(fsnotify.Create|fsnotify.Rename|fsnotify.Write|fsnotify.Remove) == 0 {
 				continue
+			}
+			// What an event says is recorded before anything looks at a file: that can take
+			// long, and the delay of an earlier event can end meanwhile.
+			if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				delete(w.existing, filepath.Base(event.Name)) // what has the name now is new
 			}
 			if event.Has(fsnotify.Create) {
 				w.mu.Lock()
@@ -375,6 +382,16 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 				w.mu.Unlock()
 			}
 			w.scheduleEvent(event.Name)
+			if event.Has(fsnotify.Remove) {
+				// Something can be there again. On macOS, this can also be the event for the
+				// empty file that paperflow replaces where a name is taken first.
+				if _, err := stat(event.Name); fileops.IsGone(err) {
+					w.forget(filepath.Base(event.Name))
+				}
+			}
+
+		case <-w.otherName:
+			w.rescanDue = !w.rescan() || w.rescanDue
 
 		case err, ok := <-errs:
 			if !ok {
@@ -438,6 +455,11 @@ func (w *Watcher) rescan() bool {
 	if err != nil {
 		log.Printf("rescanning %s: %v, trying again in %s", w.watchDir, err, w.rootCheckInterval)
 		return false
+	}
+	for name := range w.existing {
+		if _, ok := entries[name]; !ok {
+			delete(w.existing, name) // gone: a later one is new
+		}
 	}
 	complete := true
 	for name, info := range entries {
@@ -554,28 +576,74 @@ func (w *Watcher) listDir() (map[string]fs.FileInfo, error) {
 	return files, nil
 }
 
+// scheduleEvent starts the delay for path again after an event.
 func (w *Watcher) scheduleEvent(path string) {
-	next := &pendingEvent{}
 	w.mu.Lock()
-	if pending, ok := w.pending[path]; ok {
+	if pending := w.pending[path]; pending != nil {
 		pending.stop()
 	}
 	if w.settleDelay == 0 {
-		w.start(path, next)
+		w.start(path, &pendingEvent{})
 		w.mu.Unlock()
 		return
 	}
-	// Describing the file can take long. The event counts from now on.
-	w.pending[path] = next
+	// Examining the file can take long. The event counts from now on, for any file, because
+	// path can be another name of it.
+	w.pending[path] = &pendingEvent{}
+	w.examining = true
 	w.mu.Unlock()
 
-	seen := describe(path)
+	paths := []string{path}
+	all := isOtherName(path)
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.closed {
-		w.startTimer(path, &pendingEvent{seen: seen}, w.settleDelay)
+	w.examining = false
+	if all {
+		// Nothing tells which file this is about.
+		for other := range w.pending {
+			if other != path {
+				paths = append(paths, other)
+			}
+		}
+		for other := range w.running {
+			if w.pending[other] == nil {
+				paths = append(paths, other)
+			}
+		}
+		for _, other := range paths[1:] {
+			if pending := w.pending[other]; pending != nil {
+				pending.stop()
+			}
+			w.pending[other] = &pendingEvent{}
+		}
+	}
+	w.mu.Unlock()
+
+	for _, path := range paths {
+		seen := describe(path)
+		w.mu.Lock()
+		if !w.closed {
+			w.startTimer(path, &pendingEvent{seen: seen}, w.settleDelay)
+		}
+		w.mu.Unlock()
 	}
 }
+
+// isOtherName reports whether path leads to a file that has another name, or can do so.
+func isOtherName(path string) bool {
+	if hidden(path) {
+		return false // like the files of paperflow itself, and never processed
+	}
+	listed, err := isListed(path)
+	if listed && err == nil {
+		return false
+	}
+	if err == nil {
+		_, err = stat(path)
+	}
+	return !fileops.IsGone(err)
+}
+
+func hidden(path string) bool { return strings.HasPrefix(filepath.Base(path), ".") }
 
 // checkSettled returns errSuperseded if a newer event has started the delay for path again.
 // What is there now can be another file that looks the same, and is processed after that.
@@ -586,6 +654,18 @@ func (w *Watcher) checkSettled(path string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if event, ok := w.pending[path]; ok && !event.look {
+		return errSuperseded
+	}
+	if w.examining {
+		// The event can be for this file. Waiting for that could take long, and the file
+		// would have to be checked once more after it.
+		if w.pending[path] == nil {
+			next := &pendingEvent{}
+			if running := w.running[path]; running != nil {
+				next.seen = running.seen // it still has to look like that
+			}
+			w.startTimer(path, next, w.settleDelay)
+		}
 		return errSuperseded
 	}
 	return nil
@@ -642,7 +722,7 @@ func (w *Watcher) start(path string, event *pendingEvent) {
 		return
 	}
 	delete(w.pending, path)
-	running := &attempt{}
+	running := &attempt{seen: event.seen}
 	w.running[path] = running
 	w.active.Go(func() {
 		defer w.finish(path, running)
@@ -778,16 +858,8 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 	filename := filepath.Base(path)
 
 	// Skip dotfiles.
-	if strings.HasPrefix(filename, ".") {
+	if hidden(path) {
 		return
-	}
-
-	// Skip excluded patterns.
-	for _, pattern := range w.config.Exclude.Patterns {
-		if matched, _ := filepath.Match(pattern, filename); matched {
-			log.Printf("skipping excluded file: %s", filename)
-			return
-		}
 	}
 
 	// An event or a settling file can outlive the directory it was for.
@@ -798,6 +870,35 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 	} else if err != nil {
 		log.Printf("skipping %s: %v", filename, err)
 		return
+	}
+
+	// A path can also lead to a file that has another name, see fileops.IsListed. Everything
+	// that depends on the name, from the excluded patterns to one attempt at a time, would be
+	// wrong for that file. Which one it is does not matter: a rescan finds every file that has
+	// changed, and leaves the others.
+	listed, err := isListed(path)
+	if err != nil && !fileops.IsGone(err) {
+		log.Printf("looking for the name of %s: %v, trying again in %s", filename, err, w.inUseRetry)
+		w.retryLater(path)
+		return
+	}
+	if !listed {
+		w.forget(filename)
+		if _, err := stat(path); !fileops.IsGone(err) {
+			select {
+			case w.otherName <- struct{}{}:
+			default: // due already
+			}
+		}
+		return
+	}
+
+	// Skip excluded patterns.
+	for _, pattern := range w.config.Exclude.Patterns {
+		if matched, _ := filepath.Match(pattern, filename); matched {
+			log.Printf("skipping excluded file: %s", filename)
+			return
+		}
 	}
 
 	info, err := fileops.Describe(path)
