@@ -17,7 +17,8 @@ var renameAt = unix.Renameat // replaced in tests
 // renameChecked is renameNew where the system has no such rename. It first takes the name
 // dst with an empty file, which fails if there is any file, and then replaces that one. So
 // only a file that another program puts at dst without regard for the one that is there,
-// between the two steps, is replaced.
+// between the two steps, is replaced. If the empty file is gone right before the second
+// step, another program can have created one, and the error is errNameLost.
 //
 // The empty file is opened for reading only: closing it then causes no IN_CLOSE_WRITE, on
 // which Paperless-ngx would consume it. The rename causes IN_MOVED_TO, as any other.
@@ -52,9 +53,20 @@ func takeAndRename(src, dst entry, last func() error) error {
 	if err != nil {
 		return err
 	}
-	err = renameOver(src, dst, last)
-	if err == nil {
-		return nil
+	lost := false
+	err = renameOver(src, dst, func() error {
+		if err := last(); err != nil {
+			return err
+		}
+		// Right before the rename: last can take long on a slow share.
+		info, err := dst.lstat()
+		if lost = errors.Is(err, fs.ErrNotExist) || err == nil && !isReserved(info, empty); lost {
+			return errNameLost
+		}
+		return err
+	})
+	if err == nil || lost {
+		return err
 	}
 	unreserve(dst, empty)
 	if errors.Is(err, fs.ErrExist) {
@@ -94,9 +106,15 @@ func reserve(at entry) (fs.FileInfo, error) {
 	}
 }
 
+// isReserved reports whether info describes the file made by reserve. The time does not
+// count: some file systems, such as the mounts of rclone, set it again later.
+func isReserved(info, empty fs.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() == 0 && sameIdentity(info, empty)
+}
+
 // unreserve removes the file made by reserve, unless it was replaced or written to.
 func unreserve(at entry, empty fs.FileInfo) {
-	if info, err := at.lstat(); err == nil && info.Size() == 0 && sameIdentity(info, empty) {
+	if info, err := at.lstat(); err == nil && isReserved(info, empty) {
 		_ = at.remove()
 	}
 }

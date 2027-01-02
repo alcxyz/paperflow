@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-04-21
-**Updated:** 2026-12-25 (Windows, per [#7](https://github.com/alcxyz/paperflow/issues/7))
+**Updated:** 2027-01-02 (what `golang.org/x/sys` is used for)
 **History:** [replaced text](archive/ADR-001-single-binary-minimal-deps-history.md)
 **Applies to:** `go.mod`, build system
 
@@ -12,7 +12,7 @@ Paperflow targets end-users who want a simple file organizer that integrates wit
 
 ## Decision
 
-Build paperflow as a single statically-linked Go binary with only three external dependencies: `github.com/BurntSushi/toml` for config parsing, `github.com/fsnotify/fsnotify` for filesystem watching and `golang.org/x/sys` for the Windows file ownership and access functions that the standard library lacks. fsnotify needs `golang.org/x/sys` in any case, so it adds no new module. All other functionality (HTTP client, service management, notifications) uses the Go standard library. CGO is disabled in release builds.
+Build paperflow as a single statically-linked Go binary with only three external dependencies: `github.com/BurntSushi/toml` for config parsing, `github.com/fsnotify/fsnotify` for filesystem watching and `golang.org/x/sys` for system calls that the standard library lacks: renames that never replace a file, file leases and file system types on Linux and macOS, and file ownership, access rights, sharing and process functions on Windows. fsnotify needs `golang.org/x/sys` in any case, so it adds no new module. All other functionality (HTTP client, service management, notifications) uses the Go standard library, with a few Windows system calls. CGO is disabled in release builds.
 
 ## Alternatives Considered
 

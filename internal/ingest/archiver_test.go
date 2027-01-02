@@ -385,3 +385,41 @@ func TestArchiver_ArchivesOnlyTheDocument(t *testing.T) {
 		})
 	}
 }
+
+// A new file can have the name and the content of an earlier one, whose delay ends while the
+// new one is copied. Paperless must have the whole delay to see it.
+func TestArchiver_KeepsNewDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "invoice.pdf")
+	a, err := NewArchiver(t.TempDir(), "20ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moves := make(chan struct{}, 10)
+	a.move = func(_ string, _ fileops.Ref, dst string) (string, error) {
+		moves <- struct{}{}
+		return dst, nil
+	}
+	deliver := func() (string, fileops.Ref, error) {
+		return path, fileops.Ref{}, os.WriteFile(path, []byte("data"), 0644)
+	}
+	if err := a.Deliver(deliver); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Deliver(func() (string, fileops.Ref, error) {
+		a.delay = time.Hour // for the new one
+		_, _, err := deliver()
+		time.Sleep(100 * time.Millisecond) // the first delay ends
+		return path, fileops.Ref{}, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-moves:
+		t.Error("the new file was archived at the end of the earlier delay")
+	case <-time.After(50 * time.Millisecond):
+	}
+	a.Close()
+	if err := a.Deliver(func() (string, fileops.Ref, error) { return "", fileops.Ref{}, os.ErrPermission }); !errors.Is(err, os.ErrPermission) || len(a.pending) != 0 {
+		t.Errorf("Deliver = %v with %d scheduled, want the error and none", err, len(a.pending))
+	}
+}

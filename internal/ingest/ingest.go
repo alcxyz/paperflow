@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/alcxyz/paperflow/internal/config"
+	"github.com/alcxyz/paperflow/internal/fileops"
 )
 
 // Ingester hands a sorted file to Paperless-ngx.
@@ -37,12 +38,9 @@ type DirectoryIngester struct {
 
 // Ingest copies file into the consume directory and schedules archival.
 func (d *DirectoryIngester) Ingest(file *os.File, name string) error {
-	destPath, ref, err := IngestDirectory(file, name, d.Dir)
-	if err != nil {
-		return err
-	}
-	d.Archiver.Schedule(destPath, ref)
-	return nil
+	return d.Archiver.Deliver(func() (string, fileops.Ref, error) {
+		return IngestDirectory(file, name, d.Dir)
+	})
 }
 
 // APIIngester uploads files through the Paperless-ngx REST API.

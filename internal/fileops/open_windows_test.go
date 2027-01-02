@@ -74,7 +74,7 @@ func TestMoveNeverLeavesBothFiles(t *testing.T) {
 				return err
 			}
 			defer func() { _ = in.Close() }()
-			_, sorted, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
+			_, sorted, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
 			if err == nil {
 				_ = sorted.Close()
 			}

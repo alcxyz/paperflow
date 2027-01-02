@@ -2,6 +2,7 @@ package fileops
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io/fs"
 	"os"
@@ -90,8 +91,12 @@ func TestRenameCheckedCleansUp(t *testing.T) {
 					}
 				}
 			}
-			if err := renameChecked(entryAt(t, src), entryAt(t, dst), noLastCheck); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("renameChecked = %v, want %v", err, fs.ErrNotExist)
+			want := fs.ErrNotExist
+			if content != "" {
+				want = fs.ErrExist // the name belongs to the other program
+			}
+			if err := renameChecked(entryAt(t, src), entryAt(t, dst), noLastCheck); !errors.Is(err, want) {
+				t.Errorf("renameChecked = %v, want %v", err, want)
 			}
 			if got := strings.Join(dirNames(t, dir), " "); (got != "") != (content != "") || fileContent(dst) != content {
 				t.Errorf("files = %q with %q, want %q", got, fileContent(dst), content)
@@ -117,6 +122,191 @@ func TestRenameTakesTheNameOnSMB(t *testing.T) {
 		atStep = func(at string) { taken = taken || at == "renaming" && fileExists(dst) }
 		if err := renameNew(from, to, noLastCheck); err != nil || !taken || readFile(t, dst) != "document" {
 			t.Errorf("renameNew = %v, name taken first = %v, want the document there", err, taken)
+		}
+	}
+}
+
+// The empty file only keeps the name as long as it is there: another program can move it
+// away, and a third one then creates its own file.
+func TestRenameCheckedLosesTheName(t *testing.T) {
+	var made time.Time // the time of the first empty file
+	for _, tt := range []struct {
+		name  string
+		then  func(dst string) error
+		other string // content of the file at the name after that
+		quirk bool   // the file system changes the time
+		lost  bool
+	}{
+		{"moved away", func(string) error { return nil }, "", false, true},
+		{"another document", func(dst string) error { return os.WriteFile(dst, []byte("other"), 0644) }, "other", false, true},
+		{"another empty file", func(dst string) error { return os.WriteFile(dst, nil, 0644) }, "", false, true},
+		{"written to", nil, "other", false, true},
+		{"another time", nil, "", true, false},
+		{"another empty file with the same time", func(dst string) error {
+			return errors.Join(os.WriteFile(dst, nil, 0644), os.Chtimes(dst, time.Time{}, made))
+		}, "", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+			dst, away := filepath.Join(dir, "scan.pdf"), filepath.Join(t.TempDir(), "queued.pdf")
+			writeFile(t, src, "document")
+			last := func() error {
+				made = statPath(t, dst).ModTime()
+				if tt.quirk {
+					return os.Chtimes(dst, time.Time{}, made.Truncate(time.Second).Add(-time.Second))
+				}
+				if tt.then == nil && tt.other != "" {
+					return os.WriteFile(dst, []byte(tt.other), 0600)
+				}
+				if tt.then == nil {
+					return nil
+				}
+				if err := os.Rename(dst, away); err != nil {
+					return err
+				}
+				time.Sleep(20 * time.Millisecond) // for file systems with coarse times
+				return tt.then(dst)
+			}
+			err := renameChecked(entryAt(t, src), entryAt(t, dst), last)
+			if errors.Is(err, fs.ErrExist) != tt.lost || (err != nil) != tt.lost || fileExists(src) != tt.lost {
+				t.Errorf("renameChecked = %v, original there: %v; want the name lost: %v", err, fileExists(src), tt.lost)
+			}
+			if tt.lost && fileContent(dst) != tt.other {
+				t.Errorf("the other file has %q, want %q", fileContent(dst), tt.other)
+			}
+		})
+	}
+}
+
+// The document then gets another name, and is not left at a hidden one.
+func TestPlaceFileAfterLosingTheName(t *testing.T) {
+	t.Cleanup(func() { rename = renameNew })
+	rename = renameChecked
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	dst := filepath.Join(dir, "scan.pdf")
+	writeFile(t, src, "document")
+	calls := 0
+	placed, err := placeFile(entryAt(t, src), entryAt(t, dst), noLastCheck, func() error {
+		if calls++; calls > 1 {
+			return nil
+		}
+		return errors.Join(os.Remove(dst), os.WriteFile(dst, []byte("other"), 0644))
+	})
+	if err != nil || readFile(t, dst) != "other" || placed.name == "scan.pdf" || readFile(t, placed.path()) != "document" {
+		t.Errorf("placeFile = %v, %v, other file = %q; want both files", placed.name, err, fileContent(dst))
+	}
+}
+
+// A program that takes each empty file must not get a thousand of them.
+func TestPlaceFileEndsWhenNamesAreLost(t *testing.T) {
+	t.Cleanup(func() { rename = renameNew })
+	rename = renameChecked
+	src, dir := filepath.Join(t.TempDir(), "scan.pdf"), t.TempDir()
+	writeFile(t, src, "document")
+	calls := 0
+	_, err := placeFile(entryAt(t, src), entryAt(t, filepath.Join(dir, "scan.pdf")), noLastCheck, func() error {
+		calls++
+		for _, name := range dirNames(t, dir) {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrInUse) || calls != maxLost || !fileExists(src) {
+		t.Errorf("placeFile = %v after %d names, want %v after %d", err, calls, ErrInUse, maxLost)
+	}
+}
+
+// Whatever another program does once the copy has its name: an original that is still there
+// with the content of the copy is returned as such, or each attempt would add a copy. One
+// with another content is a new document.
+func TestMoveCopyReturnsOriginal(t *testing.T) {
+	skipOnOverlay(t)
+	t.Cleanup(func() { atStep, syncFile, sameIdentity = func(string) {}, (*os.File).Sync, os.SameFile })
+	disturb := map[string]func(path string) error{
+		"open for writing": func(path string) error {
+			file, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
+			if err == nil {
+				err = file.Close()
+			}
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				return nil // the lease is being broken
+			}
+			return err
+		},
+		"set time": func(path string) error { return os.Chtimes(path, time.Time{}, time.Now()) },
+		"change":   func(path string) error { return os.WriteFile(path, []byte("DOCUMENT"), 0644) },
+		"replace": func(path string) error {
+			return errors.Join(os.WriteFile(path+".new", []byte("document"), 0644), os.Rename(path+".new", path))
+		},
+		"disk error": nil,
+	}
+	for name, act := range disturb {
+		for _, leases := range []bool{true, false} {
+			if name == "open for writing" && !leases {
+				continue // disturbs nothing
+			}
+			t.Run(name+map[bool]string{true: "", false: " without lease"}[leases], func(t *testing.T) {
+				if !leases {
+					withoutLeases(t)
+				}
+				kept := 0
+				for step := 0; ; step++ {
+					dir := t.TempDir()
+					src := filepath.Join(dir, "scan.pdf")
+					writeFile(t, src, "document")
+					in, err := Open(src)
+					if err != nil {
+						t.Fatal(err)
+					}
+					steps, placed, acted := 0, false, false
+					syncFile = (*os.File).Sync
+					atStep = func(at string) {
+						placed = placed || at == "placed"
+						if !placed || acted {
+							return
+						}
+						if steps++; steps != step+1 {
+							return
+						}
+						acted = true
+						if act == nil {
+							syncFile = func(*os.File) error { return unix.EIO }
+							return
+						}
+						for _, file := range dirNames(t, dir) {
+							if leases && name == "change" {
+								continue // would wait for this test itself
+							}
+							if err := act(filepath.Join(dir, file)); err != nil {
+								t.Errorf("step %q: %v", at, err)
+							}
+						}
+					}
+					_, moved, left, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, src), entryAt(t, filepath.Join(t.TempDir(), "scan.pdf")), nil, noLastCheck)
+					atStep = func(string) {}
+					if err == nil {
+						_ = moved.Close()
+					}
+					_ = in.Close()
+					if err == nil && fileExists(src) {
+						kept++
+						known := left != nil && left.Path == src && left.Sum == sha256.Sum256([]byte("document"))
+						if same := fileContent(src) == "document"; same != known {
+							t.Errorf("step %d: original has %q, returned = %v", step, fileContent(src), known)
+						}
+					} else if left != nil {
+						t.Errorf("step %d: returned an original after %v that is there: %v", step, err, fileExists(src))
+					}
+					if !acted {
+						break
+					}
+				}
+				if kept == 0 && (!leases || name != "change" && name != "disk error") {
+					t.Error("the original never stayed, so nothing was tested")
+				}
+			})
 		}
 	}
 }

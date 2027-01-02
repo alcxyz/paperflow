@@ -29,8 +29,14 @@ type Archiver struct {
 	mu      sync.Mutex
 	pending map[string]*archival
 	closed  bool
-	// active counts running archiveFile calls. Timers add to it with mu held.
+	// active counts timers that have ended and their archiveFile calls. Timers add to it with
+	// mu held.
 	active sync.WaitGroup
+
+	// delivering is held for reading while a file is copied to the ingest directory and
+	// scheduled, and for writing while one is archived. Otherwise the end of an earlier delay
+	// could archive a new file with the same name and content before Paperless has seen it.
+	delivering sync.RWMutex
 }
 
 // archival is a document that waits for its delay.
@@ -55,6 +61,20 @@ func NewArchiver(archiveDir string, delayStr string) (*Archiver, error) {
 		move:       fileops.MoveRef,
 		pending:    make(map[string]*archival),
 	}, nil
+}
+
+// Deliver calls copyFile, which makes a file with fileops.Copy, and schedules that file.
+func (a *Archiver) Deliver(copyFile func() (string, fileops.Ref, error)) error {
+	if a != nil {
+		a.delivering.RLock()
+		defer a.delivering.RUnlock()
+	}
+	path, ref, err := copyFile()
+	if err != nil {
+		return err
+	}
+	a.Schedule(path, ref)
+	return nil
 }
 
 // Schedule queues a file that was made by fileops.Copy for archival after the
@@ -83,12 +103,22 @@ func (a *Archiver) startTimer(ingestPath string, ref fileops.Ref, delay time.Dur
 			a.mu.Unlock()
 			return
 		}
-		delete(a.pending, ingestPath)
 		a.active.Add(1)
 		a.mu.Unlock()
 		defer a.active.Done()
 
-		a.archiveFile(ingestPath, ref)
+		a.delivering.Lock()
+		defer a.delivering.Unlock()
+		// A new file can have been scheduled, or the Archiver closed, since.
+		a.mu.Lock()
+		due := a.pending[ingestPath] == next
+		if due {
+			delete(a.pending, ingestPath)
+		}
+		a.mu.Unlock()
+		if due {
+			a.archiveFile(ingestPath, ref)
+		}
 	})
 	a.pending[ingestPath] = next
 }

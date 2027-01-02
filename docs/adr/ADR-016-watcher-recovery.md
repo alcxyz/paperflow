@@ -1,7 +1,7 @@
 # ADR-016: Rescan after lost events, stop when the watch directory is lost
 
 **Status:** Accepted
-**Date:** 2026-12-25, updated 2026-12-29 (checks before processing and moving, archive on shutdown, per [#7](https://github.com/alcxyz/paperflow/issues/7) and [#50](https://github.com/alcxyz/paperflow/pull/50))
+**Date:** 2026-12-25, updated 2027-01-02 (checks before processing and moving, archive on shutdown, new watch after an error, per [#7](https://github.com/alcxyz/paperflow/issues/7) and [#50](https://github.com/alcxyz/paperflow/pull/50))
 **Applies to:** `internal/watcher/watcher.go`
 
 ## Context
@@ -10,7 +10,8 @@ The operating system drops file events when too many arrive at once, and reports
 
 ## Decision
 
-- **Lost events:** list the watch directory again and process its files as if their events had arrived. Files that were already there when paperflow started, and have not changed since, stay where they are. So does a file whose sorted copy was changed at once or could not be checked ([ADR-005](ADR-005-cross-device-move-fallback.md)), until it changes. If the directory cannot be listed, that is tried again once a minute.
+- **Lost events:** list the watch directory again and process its files as if their events had arrived. Files that were already there when paperflow started, and have not changed since, stay where they are. So does a file that already has a sorted copy but could not be removed, or whose copy was changed at once or could not be checked ([ADR-005](ADR-005-cross-device-move-fallback.md)), until it changes or is added again. If the directory cannot be listed, or a file that was there at the start cannot be examined, that is tried again once a minute.
+- **Any other error of the watch:** watch the directory again with the next check, at most a minute later, and then list it as after lost events. On Windows, the watch does not report anything after an error, for example when the connection to a server was interrupted, and nothing else shows that. The same applies if the watch is gone although the directory is still the same. If the directory cannot be watched again, that is tried once a minute. Files whose quiet period is under way keep it.
 - **Lost directory:** stop with an error and a notification. Paperflow notices this from the event for the directory itself, and checks once a minute that the path still names the directory it started with, because an unmount or a renamed parent directory causes no event. On Windows, renaming the directory itself causes none either. Paperflow makes the same check before it processes a file, on the directory it has opened for a move, and before it lists the directory again, so files in a directory that took its place stay where they are. A listing is read from one open directory, so that no description comes from another one.
 - **Shutdown:** drop files that are still settling, finish the files being processed and archived and those that have settled and wait for them, then send the notifications. A file that is not due for the archive yet stays in the consume directory ([ADR-014](ADR-014-ingest-archive.md)). A second interrupt ends the process at once.
 

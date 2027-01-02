@@ -28,7 +28,7 @@ var moves = map[string]func(src, dst string, root fs.FileInfo) error{
 			return err
 		}
 		defer func() { _ = in.Close() }()
-		_, moved, err := MoveOpen(in, want, dst, isDir(root))
+		_, moved, _, err := MoveOpen(in, want, dst, isDir(root))
 		if err != nil {
 			return err
 		}
@@ -43,7 +43,7 @@ var moves = map[string]func(src, dst string, root fs.FileInfo) error{
 		if err != nil {
 			return err
 		}
-		_, err = MoveFile(src, want, dst, isDir(root))
+		_, _, err = MoveFile(src, want, dst, isDir(root))
 		return err
 	},
 }
@@ -522,7 +522,7 @@ func TestMoveKeepsDirectoriesInPlace(t *testing.T) {
 // The caller tries again if it is not known what is in the directory.
 func TestMoveFromUnknownDirectory(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := MoveFile(filepath.Join(dir, "missing", "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || errors.Is(err, ErrDirUnknown) {
+	if _, _, err := MoveFile(filepath.Join(dir, "missing", "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || errors.Is(err, ErrDirUnknown) {
 		t.Errorf("Move from a missing directory = %v, want %v", err, ErrMoved)
 	}
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
@@ -533,7 +533,7 @@ func TestMoveFromUnknownDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
-	if _, err := MoveFile(filepath.Join(locked, "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrDirUnknown) {
+	if _, _, err := MoveFile(filepath.Join(locked, "scan.pdf"), nil, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrDirUnknown) {
 		t.Errorf("Move from a locked directory = %v, want %v", err, ErrDirUnknown)
 	}
 }

@@ -25,3 +25,9 @@ Build paperflow as a single statically-linked Go binary with only two external d
 - Distribution is straightforward: one binary per platform, no runtime prerequisites.
 - Adding features that need external libraries requires deliberate justification.
 - Platform-specific behavior (notifications, service management) must be handled with build tags and `os/exec` calls rather than higher-level abstractions.
+
+## Replaced on 2027-01-02
+
+Decision, first paragraph:
+
+Build paperflow as a single statically-linked Go binary with only three external dependencies: `github.com/BurntSushi/toml` for config parsing, `github.com/fsnotify/fsnotify` for filesystem watching and `golang.org/x/sys` for the Windows file ownership and access functions that the standard library lacks. fsnotify needs `golang.org/x/sys` in any case, so it adds no new module. All other functionality (HTTP client, service management, notifications) uses the Go standard library. CGO is disabled in release builds.

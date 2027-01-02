@@ -32,7 +32,7 @@ POST /api/documents/post_document/  (API mode)
 - **Configurable type-based sorting** -- files are moved into subdirectories based on extension, fully customizable via config
 - **Date-based structure** -- sorted files are placed in `<type>/<year>/<month>/` based on the file's modification time
 - **Paperless ingestion** -- ingestible file types are forwarded to Paperless-ngx via one of:
-  - `directory` -- copies to a local ingest directory that Paperless watches (written atomically, so Paperless never sees a partial file)
+  - `directory` -- copies to a local ingest directory that Paperless watches (written atomically, so Paperless never sees a partial document; on some network shares, an empty file can be there for an instant first)
   - `api` -- uploads directly to the Paperless-ngx REST API, one file at a time and up to 50 MiB each (larger files are sorted but not uploaded)
   - `none` -- sorting only, no ingestion
 - **Collision handling** -- if a file with the same name already exists at the destination, a timestamp suffix is appended (e.g. `invoice_1775660096.pdf`) rather than overwriting it
@@ -308,6 +308,8 @@ If a sorted folder is on another disk or a network share than the watch director
 
 - On FAT, exFAT, some network shares and in-memory folders, a change that another program makes to a file at the very moment it is moved can be lost. A longer `settle_delay` makes this less likely.
 - Some drives and shares cannot confirm that a file is stored. If one of them fails right after the move, the document can be lost.
+
+If another program keeps the original from being removed, the file is still sorted and ingested once. paperflow then leaves the original where it is, tells you in a notification, and does not sort it again unless its content changes or you remove it and add it again. Compare it with the sorted copy before you delete it: paperflow may not have been able to read it a last time.
 
 ## Ingest archive (directory mode)
 

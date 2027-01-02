@@ -111,7 +111,7 @@ func TestMoveOpenAcrossFilesystems(t *testing.T) {
 	}
 	defer func() { _ = in.Close() }()
 
-	got, moved, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
+	got, moved, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
 	if err != nil {
 		t.Fatal(err)
 	}

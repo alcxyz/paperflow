@@ -28,6 +28,8 @@ type Result struct {
 	IngestFailed bool
 	// TooLarge reports that ingestion failed because of the upload limit.
 	TooLarge bool
+	// Left is not nil if the file was copied but is still there.
+	Left *fileops.Left
 }
 
 // Organizer handles sorting files into bucket/year/month directories.
@@ -42,8 +44,8 @@ type Organizer struct {
 	// before the file is moved. It must not be nil.
 	CheckFile func(path string) error
 	// Moved is called with the path of a file once it is moved, before it is ingested. It
-	// must not be nil.
-	Moved func(path string)
+	// must not be nil. If left is not nil, the file was copied but is still there.
+	Moved func(path string, left *fileops.Left)
 }
 
 // NewOrganizer creates an Organizer with the given config.
@@ -54,7 +56,7 @@ func NewOrganizer(cfg *config.Config, ingester ingest.Ingester) *Organizer {
 		ingester:  ingester,
 		CheckDir:  func(os.FileInfo) error { return nil },
 		CheckFile: func(string) error { return nil },
-		Moved:     func(string) {},
+		Moved:     func(string, *fileops.Left) {},
 	}
 }
 
@@ -132,7 +134,7 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 	// On a name collision, Move appends a timestamp suffix.
 	var sorted *os.File
 	if file != nil {
-		destPath, sorted, err = fileops.MoveOpen(file, info, destPath, check)
+		destPath, sorted, result.Left, err = fileops.MoveOpen(file, info, destPath, check)
 		if err == nil {
 			defer func() { _ = sorted.Close() }()
 			if sorted != file {
@@ -140,14 +142,14 @@ func (o *Organizer) ProcessDescribed(path string, info fs.FileInfo) (*Result, er
 			}
 		}
 	} else {
-		destPath, err = fileops.MoveFile(path, info, destPath, check)
+		destPath, result.Left, err = fileops.MoveFile(path, info, destPath, check)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("moving %s to %s: %w", path, destDir, err)
 	}
 
 	log.Printf("sorted %s -> %s", filename, destPath)
-	o.Moved(path)
+	o.Moved(path, result.Left)
 
 	// Ingest if applicable.
 	if o.shouldIngest(b, ext) {

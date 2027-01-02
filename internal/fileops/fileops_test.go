@@ -367,7 +367,7 @@ func TestMoveOpenDoesNotCopyAfterOtherErrors(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { atStep = func(string) {} })
-	if _, _, err := MoveOpen(in, statOpen(t, in), filepath.Join(sorted, "scan.pdf"), noCheck); !errors.Is(err, fs.ErrNotExist) {
+	if _, _, _, err := MoveOpen(in, statOpen(t, in), filepath.Join(sorted, "scan.pdf"), noCheck); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("MoveOpen = %v, want %v", err, fs.ErrNotExist)
 	}
 	if names := dirNames(t, sorted); len(names) != 0 {
@@ -690,7 +690,8 @@ func entryAt(t *testing.T, path string) entry {
 
 func moveCopyTo(t *testing.T, in *os.File, dst string) (string, *os.File, error) {
 	t.Helper()
-	return moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil, noLastCheck)
+	path, moved, _, err := moveCopy(in, statOpen(t, in), nil, entryAt(t, in.Name()), entryAt(t, dst), nil, noLastCheck)
+	return path, moved, err
 }
 
 func statOpen(t *testing.T, file *os.File) fs.FileInfo {
@@ -717,7 +718,8 @@ func claimAndRemove(src entry, want fs.FileInfo, sum Sum) error {
 		return fmt.Errorf("the original stays: %w", err)
 	}
 	defer taken.close()
-	return taken.removeOriginal(want, sum)
+	_, err = taken.removeOriginal(want, sum)
+	return err
 }
 
 func fileExists(path string) bool {
@@ -743,7 +745,8 @@ func Move(src, dst string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return MoveFile(src, want, dst, noCheck)
+	path, _, err := MoveFile(src, want, dst, noCheck)
+	return path, err
 }
 
 func TestMoveOpen(t *testing.T) {
@@ -795,7 +798,7 @@ func TestMoveOpen(t *testing.T) {
 				}
 			}
 			go func() {
-				_, _, err := MoveOpen(in, want, filepath.Join(sorted, "scan.pdf"), noCheck)
+				_, _, _, err := MoveOpen(in, want, filepath.Join(sorted, "scan.pdf"), noCheck)
 				done <- err
 			}()
 			<-begun
@@ -1260,7 +1263,7 @@ func TestMoveOpenReturnsTheSortedFile(t *testing.T) {
 					taken := at == "renaming" && before == ""
 					changedCopy = crossDevice && !taken && fileExists(sorted) && fileContent(sorted) != before
 				}
-				path, got, err := MoveOpen(in, statOpen(t, in), sorted, noCheck)
+				path, got, _, err := MoveOpen(in, statOpen(t, in), sorted, noCheck)
 				atStep = func(string) {}
 				if claimed := slices.Index(steps, "claiming"); changedCopy && (claimed < 0 || changeAt <= claimed) && fileContent(src) != "document" {
 					t.Errorf("MoveOpen = %v, original = %q; want it in place", err, fileContent(src))
@@ -1460,7 +1463,7 @@ func TestMoveLeavesFileThatIsWritten(t *testing.T) {
 				return err
 			}
 			change()
-			_, err = MoveFile(src, described, dst, noCheck)
+			_, _, err = MoveFile(src, described, dst, noCheck)
 			return err
 		},
 		"MoveOpen": func(src, dst string, change func()) error {
@@ -1475,7 +1478,7 @@ func TestMoveLeavesFileThatIsWritten(t *testing.T) {
 				}
 			}
 			defer func() { atStep = func(string) {} }()
-			_, sorted, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
+			_, sorted, _, err := MoveOpen(in, statOpen(t, in), dst, noCheck)
 			if err == nil {
 				_ = sorted.Close()
 			}
@@ -1594,7 +1597,7 @@ func TestMoveOpenRejectsOtherOpenFile(t *testing.T) {
 	if err := errors.Join(os.Rename(src, src+".other"), os.Rename(src+".aside", src)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := MoveOpen(in, want, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || !fileExists(src) {
+	if _, _, _, err := MoveOpen(in, want, filepath.Join(dir, "scan.pdf"), noCheck); !errors.Is(err, ErrMoved) || !fileExists(src) {
 		t.Errorf("MoveOpen = %v, want %v and the file in place", err, ErrMoved)
 	}
 }
@@ -1668,7 +1671,7 @@ func TestMoveChecksUntilPlaced(t *testing.T) {
 func moveChecked(t *testing.T, src string, want fs.FileInfo, dst string, check CheckDir, open bool) error {
 	t.Helper()
 	if !open {
-		_, err := MoveFile(src, want, dst, check)
+		_, _, err := MoveFile(src, want, dst, check)
 		return err
 	}
 	in, err := Open(src)
@@ -1676,7 +1679,7 @@ func moveChecked(t *testing.T, src string, want fs.FileInfo, dst string, check C
 		t.Fatal(err)
 	}
 	defer func() { _ = in.Close() }()
-	_, sorted, err := MoveOpen(in, want, dst, check)
+	_, sorted, _, err := MoveOpen(in, want, dst, check)
 	if err == nil {
 		_ = sorted.Close()
 	}

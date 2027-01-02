@@ -30,6 +30,7 @@ var retryDelay = 5 * time.Second
 var (
 	statRoot = os.Stat
 	lstat    = (*os.Root).Lstat
+	newWatch = fsnotify.NewWatcher
 	stat     = fileops.Describe
 	named    = func() {}     // called between reading the names of files and examining them
 	listed   = func() {}     // called between listing the directory and watching it
@@ -70,9 +71,9 @@ type Watcher struct {
 	existing map[string]fs.FileInfo
 
 	mu sync.Mutex
-	// placed describes the files that got the error ErrPlaced, by name. They are not tried
-	// again until they change.
-	placed  map[string]fs.FileInfo
+	// placed has the files that are still there although they have a sorted copy, by name.
+	// They are not tried again until their content changes or they are added again.
+	placed  map[string]placedFile
 	pending map[string]*pendingEvent
 	// running has the attempts that may still move the file at a path. There is only one
 	// at a time for each path: two of them could take the same file, or one of them a file
@@ -82,9 +83,17 @@ type Watcher struct {
 	// active counts attempts, also while they ingest. It only grows with mu held.
 	active sync.WaitGroup
 
-	// rescanDue is whether events were lost and the directory could not be listed since.
-	// Only the event loop uses it.
-	rescanDue bool
+	// rescanDue is whether events were lost and not every file could be examined since, and
+	// rewatchDue whether the watch may have ended. Only the event loop uses them.
+	rescanDue, rewatchDue bool
+}
+
+// placedFile has one of the two.
+type placedFile struct {
+	// info describes a file that got the error ErrPlaced. Paperflow did not touch it, so a
+	// change shows in that, and a Create event is for another file.
+	info fs.FileInfo
+	left *fileops.Left // see hasCopy
 }
 
 type pendingEvent struct {
@@ -142,11 +151,16 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 		inUseRetry:        max(defaultInUseRetry, settleDelay),
 		pending:           make(map[string]*pendingEvent),
 		running:           make(map[string]*attempt),
-		placed:            make(map[string]fs.FileInfo),
+		placed:            make(map[string]placedFile),
 	}
 	w.organizer.CheckDir = w.checkDir
 	w.organizer.CheckFile = w.checkSettled
-	w.organizer.Moved = func(path string) { w.finish(path, nil) }
+	w.organizer.Moved = func(path string, left *fileops.Left) {
+		if left != nil {
+			w.leave(left)
+		}
+		w.finish(path, nil)
+	}
 	return w, nil
 }
 
@@ -155,11 +169,11 @@ func NewWatcher(cfg *config.Config) (*Watcher, error) {
 // directory can no longer be watched. Files being processed are finished
 // first; a second signal ends the process without waiting for them.
 func (w *Watcher) Run() error {
-	fsw, err := fsnotify.NewWatcher()
+	fsw, err := newWatch()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = fsw.Close() }()
+	defer func() { closeWatch(fsw) }()
 
 	// List the directory before watching it, so a file added in between is
 	// not mistaken for one that was already there.
@@ -207,9 +221,32 @@ func (w *Watcher) Run() error {
 
 	rootCheck := time.NewTicker(w.rootCheckInterval)
 	defer rootCheck.Stop()
-	rootLost := func() bool { return w.rootReplaced() || len(fsw.WatchList()) == 0 }
+	rootLost := func() bool {
+		if w.rootReplaced() {
+			return true
+		}
+		// fsnotify removes a watch that it cannot continue. The directory is still there.
+		if len(fsw.WatchList()) == 0 {
+			w.rewatchDue = true
+		}
+		return false
+	}
 
-	err = w.loop(fsw.Events, fsw.Errors, w.signals, rootCheck.C, rootLost)
+	rewatch := func() (<-chan fsnotify.Event, <-chan error, error) {
+		next, err := newWatch()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := w.watch(next); err != nil {
+			go closeWatch(next)
+			return nil, nil, err
+		}
+		go closeWatch(fsw)
+		fsw = next
+		return fsw.Events, fsw.Errors, nil
+	}
+
+	err = w.loop(fsw.Events, fsw.Errors, w.signals, rootCheck.C, rootLost, rewatch)
 	signal.Stop(w.signals)
 	if err != nil {
 		log.Printf("stopping: %v", err)
@@ -217,6 +254,20 @@ func (w *Watcher) Run() error {
 	}
 	w.shutdown()
 	return err
+}
+
+// closeWatch ends a watch. On Windows, fsnotify can wait forever for that if it has an error
+// to report at the same time.
+func closeWatch(fsw *fsnotify.Watcher) {
+	closed := make(chan struct{})
+	go func() {
+		_ = fsw.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+	}
 }
 
 // watch starts to watch the directory that was listed, and returns an error if another
@@ -235,12 +286,16 @@ func (w *Watcher) watch(fsw *fsnotify.Watcher) error {
 		return err
 	}
 	watching(true)
-	w.eventDir, err = addWatch(fsw, dir, w.watchDir)
+	eventDir, err := addWatch(fsw, dir, w.watchDir)
 	watching(false)
+	if err == nil {
+		err = w.checkRoot()
+	}
 	if err != nil {
 		return err
 	}
-	return w.checkRoot()
+	w.eventDir = eventDir
+	return nil
 }
 
 // checkAPI verifies the Paperless API connection and token, with a few attempts.
@@ -272,8 +327,8 @@ func (w *Watcher) Stop() {
 }
 
 // loop handles events until a signal arrives (nil) or the watched directory is
-// lost (an error).
-func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-chan os.Signal, rootCheck <-chan time.Time, rootLost func() bool) error {
+// lost (an error). rewatch replaces the watch, and returns its channels.
+func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-chan os.Signal, rootCheck <-chan time.Time, rootLost func() bool, rewatch func() (<-chan fsnotify.Event, <-chan error, error)) error {
 	errRootLost := fmt.Errorf("%s was removed, renamed or unmounted: restore it and restart paperflow", w.watchDir)
 	for {
 		select {
@@ -289,12 +344,22 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			if event.Name == w.watchDir && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
 				return errRootLost
 			}
+			if event.Has(fsnotify.Remove) {
+				// Something can be there again. On macOS, this can also be the event for the
+				// empty file that paperflow replaces where a name is taken first.
+				if _, err := stat(event.Name); errors.Is(err, fs.ErrNotExist) {
+					w.forget(filepath.Base(event.Name))
+				}
+			}
 			if event.Op&(fsnotify.Create|fsnotify.Rename|fsnotify.Write) == 0 {
 				continue
 			}
 			if event.Has(fsnotify.Create) {
 				w.mu.Lock()
-				delete(w.placed, filepath.Base(event.Name)) // another file, which can look the same
+				name := filepath.Base(event.Name)
+				if w.placed[name].left == nil {
+					delete(w.placed, name) // another file, which can look the same
+				}
 				if running := w.running[event.Name]; running != nil {
 					running.created = true
 				}
@@ -310,11 +375,26 @@ func (w *Watcher) loop(events <-chan fsnotify.Event, errs <-chan error, sigCh <-
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
 				log.Printf("events were lost, rescanning %s", w.watchDir)
 				w.rescanDue = !w.rescan()
+			} else {
+				// On Windows, the watch does not report anything after such an error, for
+				// example from a server. That waits for the next check, because the server
+				// may need time, and so that errors without end do not keep paperflow busy.
+				log.Printf("events can be missing, watching %s again within %s", w.watchDir, w.rootCheckInterval)
+				w.rewatchDue = true
 			}
 
 		case <-rootCheck:
 			if rootLost() {
 				return errRootLost
+			}
+			if w.rewatchDue {
+				newEvents, newErrs, err := rewatch()
+				if err != nil {
+					log.Printf("watching %s again: %v, trying again in %s", w.watchDir, err, w.rootCheckInterval)
+				} else {
+					events, errs = newEvents, newErrs
+					w.rewatchDue, w.rescanDue = false, true // for what happened in between
+				}
 			}
 			if w.rescanDue {
 				w.rescanDue = !w.rescan()
@@ -339,7 +419,8 @@ func (w *Watcher) shutdown() {
 // rescan schedules the files in the watched directory after events were lost.
 // Files that were already there when Run started and have not changed since stay
 // where they are, as they do without an overflow. It returns false if the directory could
-// not be listed. That is tried again with the next check of the directory.
+// not be listed, or one of those files not be examined. That is tried again with the next
+// check of the directory.
 func (w *Watcher) rescan() bool {
 	if w.rootReplaced() {
 		return false // the next check stops Run, unless the directory is back by then
@@ -349,14 +430,27 @@ func (w *Watcher) rescan() bool {
 		log.Printf("rescanning %s: %v, trying again in %s", w.watchDir, err, w.rootCheckInterval)
 		return false
 	}
+	complete := true
 	for name, info := range entries {
 		old, ok := w.existing[name]
-		if ok && (old == nil || info == nil || old.Size() == info.Size() && old.ModTime().Equal(info.ModTime())) {
+		if ok && old != nil && info == nil {
+			complete = false // it can have changed
+			continue
+		}
+		if ok && (old == nil || old.Size() == info.Size() && old.ModTime().Equal(info.ModTime())) {
 			continue // unchanged, or not known to have changed
 		}
-		w.scheduleEvent(filepath.Join(w.watchDir, name))
+		// One that is waiting already stays as it is: starting its delay again each minute,
+		// while another file cannot be examined, could keep it from ever ending.
+		path := filepath.Join(w.watchDir, name)
+		w.mu.Lock()
+		_, waiting := w.pending[path]
+		w.mu.Unlock()
+		if !waiting {
+			w.scheduleEvent(path)
+		}
 	}
-	return true
+	return complete
 }
 
 // rootReplaced reports whether watchDir no longer names the directory that Run
@@ -431,6 +525,9 @@ func (w *Watcher) listDir() (map[string]fs.FileInfo, error) {
 	files := make(map[string]fs.FileInfo)
 	for _, name := range names {
 		info, err := lstat(dir, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // gone: a later file with that name is a new one
+		}
 		if err != nil {
 			log.Printf("listing %s: %v", w.watchDir, err)
 			files[name] = nil
@@ -536,9 +633,49 @@ func (w *Watcher) start(path string, event *pendingEvent) {
 	})
 }
 
+// leave remembers a file that is still there although it has a sorted copy.
+func (w *Watcher) leave(left *fileops.Left) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.placed[filepath.Base(left.Path)] = placedFile{left: left}
+}
+
+// forget is for a file that is gone or has another content. What has its name is new.
+func (w *Watcher) forget(name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.placed, name)
+}
+
+// hasCopy reports whether the file at path, described by info, is one that is remembered as
+// placed. For those of leave, only the content decides, each time. Neither events nor times
+// do: paperflow causes events itself when it gives a file its name back, a program that
+// handles new files can set their times, and on Windows a file can change without a trace in
+// them.
+func (w *Watcher) hasCopy(path string, info fs.FileInfo) (bool, error) {
+	name := filepath.Base(path)
+	w.mu.Lock()
+	placed, ok := w.placed[name]
+	w.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	if placed.left == nil {
+		return fileops.Unchanged(info, placed.info), nil
+	}
+	same, err := placed.left.IsAt(path)
+	if err != nil {
+		return false, fmt.Errorf("comparing %s with its sorted copy: %w", name, err)
+	}
+	if !same {
+		w.forget(name)
+	}
+	return same, nil
+}
+
 // finish ends an attempt, or the current one if that is nil, and starts the next one if that
-// is due, also while the watcher stops: its file has settled. An attempt ends once the file is moved: ingesting it can take long, and a new file
-// at path does not have to wait for that.
+// is due, also while the watcher stops: its file has settled. An attempt ends once the file
+// is moved: ingesting it can take long, and a new file at path does not have to wait for that.
 func (w *Watcher) finish(path string, ended *attempt) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -601,6 +738,7 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 
 	info, err := fileops.Describe(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		w.forget(filename)
 		return // moved by a prior event
 	}
 	if err != nil {
@@ -617,11 +755,12 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 		return
 	}
 
-	w.mu.Lock()
-	placed := w.placed[filename]
-	w.mu.Unlock()
-	if placed != nil && fileops.Unchanged(info, placed) {
-		log.Printf("skipping %s: an earlier attempt left it in place", filename)
+	if placed, err := w.hasCopy(path, info); err != nil {
+		log.Printf("%v, trying again in %s", err, w.inUseRetry)
+		w.retryLater(path)
+		return
+	} else if placed {
+		log.Printf("skipping %s: it has a sorted copy already", filename)
 		return
 	}
 	if !settled(info) {
@@ -653,7 +792,7 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 		log.Printf("%s was not ingested: %v", filename, err)
 		w.mu.Lock()
 		if running := w.running[path]; running == nil || !running.created {
-			w.placed[filename] = info
+			w.placed[filename] = placedFile{info: info}
 		}
 		w.mu.Unlock()
 		w.notifier.Send("Not ingested", fmt.Sprintf("The sorted copy of %s was changed at once, or could not be checked or written to disk. The original stays in %s.", filename, w.watchDir))
@@ -664,4 +803,9 @@ func (w *Watcher) handle(path string, settled func(fs.FileInfo) bool) {
 		return
 	}
 	w.notifier.Notify(result)
+	if result.Left != nil {
+		name := filepath.Base(result.Left.Path)
+		log.Printf("%s has a sorted copy, but could not be removed: it stays until its content changes", name)
+		w.notifier.Send("Original kept", fmt.Sprintf("%s was sorted, but the original could not be removed from %s. Compare it with the sorted copy before you delete it.", name, w.watchDir))
+	}
 }

@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -354,7 +355,7 @@ func TestLoop_OverflowRescansDirectory(t *testing.T) {
 	sigCh := make(chan os.Signal)
 	done := make(chan error)
 	go func() {
-		done <- w.loop(make(chan fsnotify.Event), errs, sigCh, nil, nil)
+		done <- w.loop(make(chan fsnotify.Event), errs, sigCh, nil, nil, nil)
 	}()
 
 	// None of these changes is reported as an event.
@@ -653,9 +654,8 @@ func TestListDir_KeepsUnknownFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	broken, hasBroken := files["broken.pdf"]
-	gone, hasGone := files["gone.pdf"]
-	if len(files) != 3 || !hasBroken || broken != nil || !hasGone || gone != nil || files["scan.pdf"] == nil {
-		t.Errorf("files = %v, want all three, with a description of scan.pdf only", files)
+	if len(files) != 2 || !hasBroken || broken != nil || files["scan.pdf"] == nil {
+		t.Errorf("files = %v, want the two that are there, with a description of scan.pdf only", files)
 	}
 }
 
@@ -665,7 +665,7 @@ func TestLoop_ChecksDirectoryWithoutEvents(t *testing.T) {
 	lost := make(chan bool)
 	done := make(chan error)
 	go func() {
-		done <- w.loop(nil, nil, nil, check, func() bool { return <-lost })
+		done <- w.loop(nil, nil, nil, check, func() bool { return <-lost }, nil)
 	}()
 
 	check <- time.Now()
@@ -1011,7 +1011,7 @@ func TestHandle_LeavesPlacedFile(t *testing.T) {
 
 	// The user can add the same file again, which looks the same on Windows.
 	events, sigCh, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
-	go func() { done <- w.loop(events, nil, sigCh, nil, nil) }()
+	go func() { done <- w.loop(events, nil, sigCh, nil, nil, nil) }()
 	events <- fsnotify.Event{Name: path, Op: fsnotify.Create}
 	waitFor(t, 5*time.Second, func() bool { return attempts.Load() == 3 })
 	sigCh <- os.Interrupt
@@ -1283,7 +1283,7 @@ func TestHandle_PlacedIsNotTheNewFile(t *testing.T) {
 			w := testWatcher(t, dir)
 			w.settleDelay = 0
 			events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
-			go func() { done <- w.loop(events, nil, signals, nil, nil) }()
+			go func() { done <- w.loop(events, nil, signals, nil, nil, nil) }()
 			var attempts atomic.Int32
 			w.organizer.CheckDir = func(os.FileInfo) error {
 				if attempts.Add(1) > 1 {
@@ -1324,14 +1324,15 @@ func TestLoop_RepeatsFailedRescan(t *testing.T) {
 	path := filepath.Join(dir, "scan.pdf")
 	writeTestFile(t, path, []byte("data"))
 	errs, check, signals, done := make(chan error), make(chan time.Time), make(chan os.Signal), make(chan error)
-	go func() { done <- w.loop(nil, errs, signals, check, func() bool { return false }) }()
+	events := make(chan fsnotify.Event)
+	go func() { done <- w.loop(events, errs, signals, check, func() bool { return false }, nil) }()
 
 	if err := os.Rename(dir, dir+".away"); err != nil {
 		t.Fatal(err)
 	}
 	errs <- fsnotify.ErrEventOverflow
-	check <- time.Now() // received once the first rescan has failed
-	errs <- errors.New("synthetic")
+	check <- time.Now()                                      // received once the first rescan has failed
+	events <- fsnotify.Event{Name: path, Op: fsnotify.Chmod} // and this one after the second
 	if err := os.Rename(dir+".away", dir); err != nil {
 		t.Fatal(err)
 	}
@@ -1393,4 +1394,299 @@ func TestShutdown_ProcessesSettledFile(t *testing.T) {
 			})
 		}
 	}
+}
+
+// After an error, the watch may have ended without any other sign.
+func TestLoop_ReplacesWatchAfterError(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	first, second := filepath.Join(dir, "first.pdf"), filepath.Join(dir, "second.pdf")
+	writeTestFile(t, first, []byte("data"))
+	events, errs, check := make(chan fsnotify.Event), make(chan error), make(chan time.Time)
+	signals, done := make(chan os.Signal), make(chan error)
+	calls := 0
+	rewatch := func() (<-chan fsnotify.Event, <-chan error, error) {
+		if calls++; calls == 1 {
+			return nil, nil, errors.New("synthetic failure")
+		}
+		return events, errs, nil
+	}
+	oldErrs := make(chan error)
+	go func() {
+		done <- w.loop(make(chan fsnotify.Event), oldErrs, signals, check, func() bool { return false }, rewatch)
+	}()
+	check <- time.Now() // without an error, the watch stays
+	oldErrs <- errors.New("synthetic")
+	check <- time.Now()
+	check <- time.Now()
+	waitFor(t, 5*time.Second, func() bool { return !exists(first) })
+	writeTestFile(t, second, []byte("data"))
+	events <- fsnotify.Event{Name: second, Op: fsnotify.Create}
+	waitFor(t, 5*time.Second, func() bool { return !exists(second) })
+	check <- time.Now()
+	signals <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	if calls != 2 {
+		t.Errorf("the watch was replaced %d times, want one failure and one success", calls)
+	}
+	w.shutdown()
+}
+
+// The same with the real watch, of which only the error is made up.
+func TestRun_WatchesAgainAfterError(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	w.rootCheckInterval = 20 * time.Millisecond
+	watches := make(chan *fsnotify.Watcher, 10)
+	newWatch = func() (*fsnotify.Watcher, error) {
+		fsw, err := fsnotify.NewWatcher()
+		watches <- fsw
+		return fsw, err
+	}
+	t.Cleanup(func() { newWatch = fsnotify.NewWatcher })
+	done := make(chan error)
+	go func() { done <- w.Run() }()
+	(<-watches).Errors <- errors.New("synthetic") // received once Run is in its loop
+	second := <-watches
+	waitFor(t, 5*time.Second, func() bool { return len(second.WatchList()) == 1 })
+	// On Windows, fsnotify can also end the watch by itself.
+	for _, dir := range second.WatchList() {
+		if err := second.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	third := <-watches
+	waitFor(t, 5*time.Second, func() bool { return len(third.WatchList()) == 1 })
+	path := filepath.Join(dir, "scan.pdf")
+	time.Sleep(100 * time.Millisecond) // the rescan is over, so only an event leads to the file
+	writeTestFile(t, path, []byte("data"))
+	waitFor(t, 5*time.Second, func() bool { return !exists(path) })
+	w.Stop()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
+// A changed file that cannot be examined for a moment is not forgotten.
+func TestRescan_RepeatsForUnknownFile(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Millisecond
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	var err error
+	if w.existing, err = w.listDir(); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, path, []byte("new data"))
+	lstat = func(*os.Root, string) (os.FileInfo, error) { return nil, errors.New("synthetic failure") }
+	t.Cleanup(func() { lstat = (*os.Root).Lstat })
+	if w.rescan() {
+		t.Error("the rescan counts as complete")
+	}
+	lstat = (*os.Root).Lstat
+	if !w.rescan() {
+		t.Error("the second rescan is not complete")
+	}
+	waitFor(t, 5*time.Second, func() bool { return !exists(path) })
+	w.shutdown()
+}
+
+// An original that has a sorted copy stays, whatever events come for it and whatever its
+// time is. Only another content, or a file that is added after it was gone, is a new one.
+func TestLeave_OnlyContentTells(t *testing.T) {
+	for _, tt := range []struct {
+		name                 string
+		before, after        int // Create events during the attempt, and once it is over
+		touch, change, added bool
+		stays                bool
+	}{
+		{"no event", 0, 0, false, false, false, true},
+		{"one event", 0, 1, false, false, false, true},
+		{"two events", 0, 2, false, false, false, true},
+		{"one event before", 1, 0, false, false, false, true},
+		{"one event before and one after", 1, 1, false, false, false, true},
+		{"two events before", 2, 0, false, false, false, true},
+		{"three events", 1, 2, false, false, false, true},
+		{"another time", 0, 2, true, false, false, true},
+		{"another content with the same time", 0, 2, false, true, false, false},
+		{"another content without event", 0, 0, false, true, false, false},
+		{"added again", 0, 2, false, false, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "scan.pdf")
+			writeTestFile(t, path, []byte("data"))
+			info, err := fileops.Describe(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := testWatcher(t, dir)
+			w.settleDelay = time.Hour // so that no event leads to an attempt here
+			w.running[path] = &attempt{}
+			events, signals, done := make(chan fsnotify.Event), make(chan os.Signal), make(chan error)
+			go func() { done <- w.loop(events, nil, signals, nil, nil, nil) }()
+			send := func(times int, op fsnotify.Op) {
+				for range times {
+					events <- fsnotify.Event{Name: path, Op: op}
+				}
+				events <- fsnotify.Event{Name: path, Op: fsnotify.Chmod} // received once the others are handled
+			}
+			send(tt.before, fsnotify.Create)
+			w.organizer.Moved(path, &fileops.Left{Path: path, Sum: sha256.Sum256([]byte("data"))})
+			send(1, fsnotify.Remove) // for something that was there before, since the file is there
+			if tt.added {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				send(1, fsnotify.Remove)
+				writeTestFile(t, path, []byte("data"))
+			}
+			send(tt.after, fsnotify.Create)
+			signals <- os.Interrupt
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			w.cancelPending()
+			clear(w.pending)
+			for range 2 { // the second time without a new event
+				if tt.touch {
+					if err := os.Chtimes(path, time.Time{}, time.Now().Add(time.Hour)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tt.change {
+					time.Sleep(20 * time.Millisecond) // for file systems with coarse times
+					writeTestFile(t, path, []byte("DATA"))
+					tt.change = false
+					if tt.after > 0 { // on Windows, only the content then shows it
+						if err := os.Chtimes(path, time.Time{}, info.ModTime()); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				w.handleEvent(path)
+				if exists(path) != tt.stays {
+					t.Fatalf("file in place = %v, want %v", !tt.stays, tt.stays)
+				}
+			}
+			if !tt.stays {
+				return
+			}
+			// Gone for long enough to be noticed, and added again.
+			if err := os.Rename(path, path+".away"); err != nil {
+				t.Fatal(err)
+			}
+			w.handleEvent(path)
+			if err := os.Rename(path+".away", path); err != nil {
+				t.Fatal(err)
+			}
+			w.handleEvent(path)
+			if exists(path) {
+				t.Error("a file that was added again stays")
+			}
+			w.shutdown()
+		})
+	}
+}
+
+// An original that cannot be compared with its copy is neither sorted nor forgotten, and a
+// new one in its place does not count as the old one in a later attempt.
+func TestLeave_ComparesAgain(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("DATA"))
+	w := testWatcher(t, dir)
+	w.inUseRetry = time.Hour
+	sum := fileops.Sum(sha256.Sum256([]byte("data")))
+
+	w.leave(&fileops.Left{Path: path, Sum: sum})
+	if err := os.Rename(path, path+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0755); err != nil { // cannot be read, for any user
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path + ".away")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat = func(string) (os.FileInfo, error) { return info, nil }
+	t.Cleanup(func() { stat = fileops.Describe })
+	if same, err := w.hasCopy(path, info); same || err == nil {
+		t.Errorf("hasCopy = %v, %v for a file that cannot be read, want an error", same, err)
+	}
+	if len(w.placed) != 1 {
+		t.Error("the file was forgotten")
+	}
+	if err := errors.Join(os.Remove(path), os.Rename(path+".away", path)); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first attempt at the new file ends because another program uses it.
+	attempts := 0
+	w.organizer.CheckFile = func(string) error {
+		if attempts++; attempts == 1 {
+			return fileops.ErrInUse
+		}
+		return nil
+	}
+	w.handleEvent(path)
+	if w.pending[path] == nil || !exists(path) {
+		t.Error("the file is not tried again")
+	}
+	w.handleEvent(path)
+	if exists(path) {
+		t.Error("the new file counts as the one that has a copy")
+	}
+	// Once that is sorted, the earlier document can be added again.
+	writeTestFile(t, path, []byte("data"))
+	w.handleEvent(path)
+	if exists(path) {
+		t.Error("a file that was added later counts as the original")
+	}
+	w.shutdown()
+}
+
+// Closing a file that another program kept from being read may cause no event.
+func TestHandle_RepeatsComparison(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := os.Open(path); err == nil {
+		_ = file.Close()
+		t.Skip("a file without permissions can be read here")
+	}
+	w := testWatcher(t, dir)
+	w.inUseRetry = time.Hour
+	w.leave(&fileops.Left{Path: path, Sum: sha256.Sum256([]byte("data"))})
+	w.handleEvent(path)
+	if w.pending[path] == nil || !exists(path) {
+		t.Errorf("tried again = %v, in place = %v; want both", w.pending[path] != nil, exists(path))
+	}
+	w.shutdown()
+}
+
+// A file that cannot be examined repeats the rescan, which must not start the delay of each
+// other file again.
+func TestRescan_KeepsDelays(t *testing.T) {
+	dir := t.TempDir()
+	w := testWatcher(t, dir)
+	w.settleDelay = time.Hour
+	path := filepath.Join(dir, "scan.pdf")
+	writeTestFile(t, path, []byte("data"))
+	w.rescan()
+	first := w.pending[path]
+	w.rescan()
+	if first == nil || w.pending[path] != first {
+		t.Error("the delay was started again")
+	}
+	w.shutdown()
 }
